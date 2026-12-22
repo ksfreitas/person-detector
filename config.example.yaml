@@ -23,6 +23,7 @@ detector:
   model_bin: /opt/person-detector/model/model.ncnn.bin
   input_size: 320       # must match the exported model
   threads: 2            # NCNN CPU threads; 2 is fastest on a busy Pi 4, 4 contends with other services
+  device: cpu           # cpu, auto (first hardware GPU, else CPU), vulkan or vulkan:N; see README
   confidence: 0.5       # fallback sensitivity when neither defaults nor the camera set one
   nms_iou: 0.45
 

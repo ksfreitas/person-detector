@@ -46,6 +46,8 @@ FFMPEG_TIMEOUT_US = "10000000"
 BACKOFF_MIN = 2.0           # first reconnection delay, seconds
 BACKOFF_MAX = 60.0
 OUTAGE_REMINDER_S = 600.0   # spacing of "still unavailable" warnings during an outage
+DEVICE_RE = re.compile(r"cpu|auto|vulkan(:\d+)?")
+SOFTWARE_GPU_MARKERS = ("llvmpipe", "lavapipe", "softpipe", "swiftshader")  # CPU-emulated Vulkan devices
 
 logger = logging.getLogger("person_detector")
 _REQUIRED: Any = object()   # sentinel: the setting has no default
@@ -79,6 +81,7 @@ class DetectorConfig:
     model_bin: str
     input_size: int
     threads: int
+    device: str
     confidence: float
     nms_iou: float
 
@@ -215,9 +218,12 @@ def load_config(path: str) -> AppConfig:
         model_bin=_text(det_raw, "detector.", "model_bin", "/opt/person-detector/model/model.ncnn.bin"),
         input_size=_integer(det_raw, "detector.", "input_size", 320, minimum=32),
         threads=_integer(det_raw, "detector.", "threads", 2, minimum=1),
+        device=(_text(det_raw, "detector.", "device", "cpu") or "").strip().lower(),
         confidence=_number(det_raw, "detector.", "confidence", 0.5, lambda v: 0 < v < 1, UNIT_INTERVAL),
         nms_iou=_number(det_raw, "detector.", "nms_iou", 0.45, lambda v: 0 < v < 1, UNIT_INTERVAL),
     )
+    if not DEVICE_RE.fullmatch(detector_cfg.device):
+        raise ValueError("'detector.device' must be cpu, auto, vulkan or vulkan:N")
     level = (_text(log_raw, "logging.", "level", "INFO") or "").upper()
     if level not in LOG_LEVELS:
         raise ValueError("'logging.level' must be DEBUG, INFO, WARNING or ERROR")
@@ -321,6 +327,30 @@ def setup_logging(cfg: LoggingConfig, to_stderr: bool = False) -> None:
     root = logging.getLogger()
     root.addHandler(handler)
     root.setLevel(cfg.level)
+
+
+def select_device(spec: str) -> tuple[int | None, str]:
+    """Resolve detector.device into (Vulkan device index, or None for the CPU, and a description).
+
+    "auto" takes the first hardware GPU and skips CPU-emulated Vulkan devices such as llvmpipe.
+    A missing Vulkan device falls back to the CPU with a warning instead of stopping the service.
+    """
+    if spec == "cpu":
+        return None, "CPU"
+    try:
+        gpus = [(i, ncnn.get_gpu_info(i).device_name()) for i in range(ncnn.get_gpu_count())]
+    except Exception:  # NCNN built without Vulkan, or no Vulkan loader
+        gpus = []
+    if spec == "auto":
+        for index, name in gpus:
+            if not any(marker in name.lower() for marker in SOFTWARE_GPU_MARKERS):
+                return index, f"Vulkan device {index} ({name})"
+        return None, "CPU (no hardware Vulkan GPU found)"
+    index = int(spec.split(":", 1)[1]) if ":" in spec else 0
+    if index < len(gpus):
+        return index, f"Vulkan device {index} ({gpus[index][1]})"
+    logger.warning("detector: Vulkan device %d not found (%d available), using the CPU", index, len(gpus))
+    return None, "CPU (Vulkan device not found)"
 
 
 class FrameQueue:
@@ -493,15 +523,20 @@ class CameraReader(threading.Thread):
 class PersonDetector:
     """NCNN runtime wrapper for a YOLO11n model; reports people only (COCO class 0)."""
 
-    def __init__(self, param_path: str, bin_path: str, input_size: int, threads: int) -> None:
+    def __init__(self, param_path: str, bin_path: str, input_size: int, threads: int, device: str = "cpu") -> None:
         for path in (param_path, bin_path):
             if not os.path.isfile(path):
                 raise FileNotFoundError(f"model file not found: {path}")
         self.input_size = input_size
+        vulkan_index, self.device_description = select_device(device)
         self._net = ncnn.Net()
-        # Vulkan must stay off: enabling it segfaults on the target Raspberry Pi.
-        # The option has to be set before load_param().
-        self._net.opt.use_vulkan_compute = False
+        # The Vulkan options have to be set before load_param(). Vulkan is switched off
+        # explicitly for the CPU: leaving NCNN's default on segfaults on the Raspberry Pi.
+        if vulkan_index is None:
+            self._net.opt.use_vulkan_compute = False
+        else:
+            self._net.opt.use_vulkan_compute = True
+            self._net.set_vulkan_device(vulkan_index)
         self._net.opt.num_threads = threads
         self._net.load_param(param_path)
         self._net.load_model(bin_path)
@@ -757,7 +792,8 @@ class Monitor:
         self.frames = FrameQueue()
         self.mqtt = MqttPublisher(config.mqtt, on_ready=self._publish_all)
         self.detector = PersonDetector(config.detector.model_param, config.detector.model_bin,
-                                       config.detector.input_size, config.detector.threads)
+                                       config.detector.input_size, config.detector.threads,
+                                       config.detector.device)
         self.states = {camera.id: CameraState(camera, self.mqtt) for camera in self.cameras}
         self.readers: dict[str, CameraReader] = {}
         for camera in self.cameras:
@@ -769,6 +805,7 @@ class Monitor:
 
     def run(self) -> int:
         logger.info("person-detector %s starting with %d camera(s)", VERSION, len(self.cameras))
+        logger.info("detector: %s, %d CPU threads", self.detector.device_description, self.config.detector.threads)
         worker = threading.Thread(target=self._detection_loop, name="detector", daemon=True)
         try:
             self.mqtt.start()
@@ -864,11 +901,15 @@ def run_test_image(config: AppConfig, image_path: str) -> int:
     frame = np.frombuffer(result.stdout, dtype=np.uint8).reshape(size, size, 3)
     try:
         detector = PersonDetector(config.detector.model_param, config.detector.model_bin,
-                                  size, config.detector.threads)
+                                  size, config.detector.threads, config.detector.device)
     except Exception:
         logger.exception("cannot load the model")
         return 1
+    print(f"device: {detector.device_description}")
+    detector.detect(frame, config.detector.confidence, config.detector.nms_iou)  # warm-up
+    started = time.perf_counter()
     detections = detector.detect(frame, config.detector.confidence, config.detector.nms_iou)
+    print(f"inference: {(time.perf_counter() - started) * 1000:.0f} ms")
     print(f"persons: {len(detections)}")
     for score, (x1, y1, x2, y2) in detections:
         print(f"  score={score:.2f} box=({round(x1)},{round(y1)},{round(x2)},{round(y2)})")
@@ -909,6 +950,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check_config:
         print("config OK")
+        print(f"  detector: device={config.detector.device} threads={config.detector.threads}")
         for camera in config.cameras:
             state = "enabled" if camera.enabled else "disabled"
             print(f"  {camera.id}: name={camera.name!r} channel={camera.channel} fps={camera.fps:g} "

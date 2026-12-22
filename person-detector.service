@@ -13,6 +13,9 @@ RestartSec=5s
 Nice=10
 LogsDirectory=person-detector
 LogsDirectoryMode=0750
+CacheDirectory=person-detector
+Environment=MESA_SHADER_CACHE_DIR=/var/cache/person-detector
+SupplementaryGroups=render video
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

@@ -71,7 +71,7 @@ percent-encoded in the `password` value. The systemd unit creates
 | --- | --- |
 | `dvr` | `host`, `username`, `password`, `rtsp_url` template, `rtsp_transport` (`tcp`/`udp`), `subtype` (0 main, 1 sub) |
 | `mqtt` | `host`, `port`, `username`, `password`, `client_id`, `base_topic`, `discovery_prefix`, `ha_status_topic` |
-| `detector` | `model_param`, `model_bin`, `input_size` (must match the model), `threads`, `confidence`, `nms_iou` |
+| `detector` | `model_param`, `model_bin`, `input_size` (must match the model), `threads`, `device` (`cpu`, `auto`, `vulkan`, `vulkan:N`), `confidence`, `nms_iou` |
 | `defaults` | per-camera defaults: `fps`, `confidence`, `detect_frames`, `clear_after`, `stale_after` |
 | `cameras` | list of `id` (lowercase, digits, underscores), `name`, `channel` (from 1), optional `enabled: false` and any default |
 | `logging` | `file`, `level`, `stats_interval` (seconds, 0 disables the statistics line) |
@@ -80,6 +80,29 @@ Each camera may override any value from `defaults`. The shipped example monitors
 channel 7 at 2 fps and channels 6 and 8 at 1 fps.
 
 `confidence` is the detection sensitivity, a minimum person score from 0 to 1: lower values detect more (and raise more false alarms), higher values are stricter. Set it under `defaults` or per camera.
+
+## Hardware acceleration
+
+NCNN can run the model on a GPU through Vulkan. Choose it with `detector.device`:
+
+| Value | Meaning |
+| --- | --- |
+| `cpu` | CPU only (default) |
+| `auto` | first hardware Vulkan GPU, otherwise the CPU; CPU-emulated devices such as llvmpipe are skipped |
+| `vulkan` / `vulkan:N` | Vulkan device 0 / N; falls back to the CPU with a warning if it does not exist |
+
+Requirements: a Vulkan driver (`mesa-vulkan-drivers` on Ubuntu), a GPU render node in
+`/dev/dri` (on a Raspberry Pi this needs `dtoverlay=vc4-kms-v3d` in
+`/boot/firmware/config.txt`) and access to it, which the systemd unit grants through the
+`render` and `video` groups. The log and `--test-image` show the device in use.
+
+The first start on a GPU compiles its shaders, which can take minutes on small GPUs;
+Mesa caches them in `/var/cache/person-detector` for the next starts.
+
+Measured on a Raspberry Pi 4: about 0.2 s per detection on the CPU and about 1.5 s on
+the V3D GPU, so keep `cpu` there. A GPU helps on machines with a capable GPU, such as
+a mini PC with Intel or AMD graphics. NPUs such as Hailo or Coral are not supported by
+NCNN and would need another backend.
 
 ## MQTT topics
 
@@ -123,4 +146,4 @@ whenever Home Assistant announces `online` on `homeassistant/status`.
 `person-detector.service` runs the app as the `person-detector` user with
 `Restart=always`. It starts after the network is online and after Mosquitto.
 Stream and broker failures are retried with a backoff of 2 s doubling up to 60 s,
-and a stalled stream is restarted by the watchdog.
+and a stalled stream is restarted by the watchdog. The unit also adds the `render` and `video` groups (GPU access) and keeps the GPU shader cache in `/var/cache/person-detector`.
