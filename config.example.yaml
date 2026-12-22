@@ -1,0 +1,57 @@
+# person-detector configuration. Copy to config.yaml and adjust.
+dvr:
+  host: 192.168.0.2
+  username: admin
+  password: "CHANGE_ME"
+  # {username}, {password}, {host}, {channel} and {subtype} are replaced at runtime.
+  rtsp_url: "rtsp://{username}:{password}@{host}/cam/realmonitor?channel={channel}&subtype={subtype}"
+  rtsp_transport: tcp   # tcp or udp
+  subtype: 1            # 0 = main stream, 1 = sub stream (lighter)
+
+mqtt:
+  host: localhost
+  port: 1883
+  username: null
+  password: null
+  client_id: person-detector
+  base_topic: person_detector
+  discovery_prefix: homeassistant
+  ha_status_topic: homeassistant/status
+
+detector:
+  model_param: /opt/person-detector/model/model.ncnn.param
+  model_bin: /opt/person-detector/model/model.ncnn.bin
+  input_size: 320       # must match the exported model
+  threads: 2            # NCNN CPU threads; 2 is fastest on a busy Pi 4, 4 contends with other services
+  confidence: 0.5       # fallback sensitivity when neither defaults nor the camera set one
+  nms_iou: 0.45
+
+# Defaults for every camera; each camera may override any of them.
+defaults:
+  fps: 1                # frames analysed per second
+  confidence: 0.5       # detection sensitivity: minimum person score from 0 to 1; lower = more sensitive (more detections and more false alarms), higher = stricter
+  detect_frames: 1      # consecutive frames with a person before reporting "detected"
+  clear_after: 10       # seconds without a person before reporting "cleared"
+  stale_after: 15       # seconds without frames before the camera is reported unavailable
+
+cameras:
+  - id: garage_1        # lowercase letters, digits and underscores; used in topics
+    name: Garage 1
+    channel: 7          # DVR channel, numbered from 1
+    fps: 2
+    confidence: 0.5     # per-camera sensitivity (0 to 1), overrides defaults
+  - id: pool_gourmet
+    name: Pool (gourmet area)
+    channel: 6
+    fps: 1
+    confidence: 0.5     # per-camera sensitivity (0 to 1), overrides defaults
+  - id: garage_2
+    name: Garage 2
+    channel: 8
+    fps: 1
+    confidence: 0.5     # per-camera sensitivity (0 to 1), overrides defaults
+
+logging:
+  file: /var/log/person-detector/person-detector.log
+  level: INFO
+  stats_interval: 3600  # seconds between one-line statistics per camera; 0 disables

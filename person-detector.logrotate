@@ -1,0 +1,10 @@
+/var/log/person-detector/*.log {
+    weekly
+    rotate 4
+    maxsize 5M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    su person-detector person-detector
+}

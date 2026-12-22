@@ -1,0 +1,9 @@
+# Local configuration with DVR credentials: only config.example.yaml is versioned
+config.yaml
+
+# Runtime artifacts
+venv/
+model/
+__pycache__/
+*.py[cod]
+*.log

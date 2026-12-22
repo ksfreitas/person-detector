@@ -1,0 +1,22 @@
+[Unit]
+Description=Person detector for DVR cameras (YOLO11n), reporting to Home Assistant via MQTT
+Wants=network-online.target
+After=network-online.target mosquitto.service
+
+[Service]
+Type=simple
+User=person-detector
+Group=person-detector
+ExecStart=/opt/person-detector/venv/bin/python /opt/person-detector/person_detector.py --config /opt/person-detector/config.yaml
+Restart=always
+RestartSec=5s
+Nice=10
+LogsDirectory=person-detector
+LogsDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,4 @@
+ncnn
+numpy
+paho-mqtt>=2.0
+PyYAML

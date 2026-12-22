@@ -1,0 +1,941 @@
+#!/usr/bin/env python3
+"""Person detector for DVR cameras, reporting to Home Assistant over MQTT.
+
+Every enabled camera is decoded by an ffmpeg subprocess (RTSP, letterboxed to
+the model input size). A single detection worker analyses the latest frame of
+each camera with a YOLO11n model exported to NCNN and publishes the results to
+Mosquitto: retained availability, occupancy, count and attributes topics, plus
+a non-retained event for every detected / cleared transition. Home Assistant
+discovery is published on every connection, so the entities appear automatically.
+
+Modes: run as a service (default), --check-config, and --test-image PATH.
+"""
+
+import argparse
+import json
+import logging
+import logging.handlers
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import IO, Any
+
+import ncnn
+import numpy as np
+import paho.mqtt.client as mqtt
+import yaml
+
+VERSION = "1.0.0"
+DEFAULT_CONFIG = "/opt/person-detector/config.yaml"
+DEFAULT_RTSP_URL = "rtsp://{username}:{password}@{host}/cam/realmonitor?channel={channel}&subtype={subtype}"
+UNIT_INTERVAL = "between 0 and 1 (exclusive)"
+CAMERA_ID_RE = re.compile(r"[a-z0-9_]+")
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+PERSON_ROW = 4              # row of COCO class 0 ("person") in the (84, N) output
+OUTPUT_ROWS = 84            # 4 box values followed by 80 class scores
+LETTERBOX_COLOR = "0x727272"
+FFMPEG_TIMEOUT_US = "10000000"
+BACKOFF_MIN = 2.0           # first reconnection delay, seconds
+BACKOFF_MAX = 60.0
+OUTAGE_REMINDER_S = 600.0   # spacing of "still unavailable" warnings during an outage
+
+logger = logging.getLogger("person_detector")
+_REQUIRED: Any = object()   # sentinel: the setting has no default
+
+
+@dataclass(frozen=True)
+class DvrConfig:
+    host: str
+    username: str
+    password: str
+    rtsp_url: str
+    rtsp_transport: str
+    subtype: int
+
+
+@dataclass(frozen=True)
+class MqttConfig:
+    host: str
+    port: int
+    username: str | None
+    password: str | None
+    client_id: str
+    base_topic: str
+    discovery_prefix: str
+    ha_status_topic: str
+
+
+@dataclass(frozen=True)
+class DetectorConfig:
+    model_param: str
+    model_bin: str
+    input_size: int
+    threads: int
+    confidence: float
+    nms_iou: float
+
+
+@dataclass(frozen=True)
+class LoggingConfig:
+    file: str
+    level: str
+    stats_interval: float
+
+
+@dataclass(frozen=True)
+class CameraConfig:
+    id: str
+    name: str
+    channel: int
+    enabled: bool
+    fps: float
+    confidence: float
+    detect_frames: int
+    clear_after: float
+    stale_after: float
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    dvr: DvrConfig
+    mqtt: MqttConfig
+    detector: DetectorConfig
+    logging: LoggingConfig
+    cameras: list[CameraConfig]
+
+
+# ----------------------------------------------------------------- configuration
+
+def _lookup(section: dict[str, Any], prefix: str, key: str, default: Any = _REQUIRED) -> Any:
+    """Return section[key]; a missing or null value falls back to the default."""
+    value = section.get(key)
+    if value is not None:
+        return value
+    if default is _REQUIRED:
+        raise ValueError(f"missing required setting '{prefix}{key}'")
+    return default
+
+
+def _text(section: dict[str, Any], prefix: str, key: str, default: Any = _REQUIRED) -> str | None:
+    value = _lookup(section, prefix, key, default)
+    return None if value is None else str(value)
+
+
+def _integer(section: dict[str, Any], prefix: str, key: str,
+             default: Any = _REQUIRED, minimum: int = 0) -> int:
+    value = _lookup(section, prefix, key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"'{prefix}{key}' must be an integer >= {minimum}")
+    return value
+
+
+def _number(section: dict[str, Any], prefix: str, key: str, default: Any,
+            valid: Callable[[float], bool], rule: str) -> float:
+    value = _lookup(section, prefix, key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not valid(value):
+        raise ValueError(f"'{prefix}{key}' must be {rule}")
+    return float(value)
+
+
+def _section(raw: dict[str, Any], key: str) -> dict[str, Any]:
+    value = raw.get(key) or {}
+    if not isinstance(value, dict):
+        raise ValueError(f"'{key}' must be a mapping")
+    return value
+
+
+def _camera(entry: Any, index: int, defaults: dict[str, Any], confidence: float) -> CameraConfig:
+    """Merge the defaults into one camera entry (camera keys win) and validate it."""
+    if not isinstance(entry, dict):
+        raise ValueError(f"cameras[{index}] must be a mapping")
+    prefix = f"cameras[{index}]."
+    camera_id = _text(entry, prefix, "id")
+    if not CAMERA_ID_RE.fullmatch(camera_id):
+        raise ValueError(f"'{prefix}id' may only contain lowercase letters, digits and underscores")
+    merged = {**defaults, **entry}
+    enabled = merged.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError(f"'{prefix}enabled' must be true or false")
+    return CameraConfig(
+        id=camera_id,
+        name=_text(entry, prefix, "name", camera_id),
+        channel=_integer(entry, prefix, "channel", minimum=1),
+        enabled=enabled,
+        fps=_number(merged, prefix, "fps", 1, lambda v: 0 < v <= 10, "greater than 0 and at most 10"),
+        confidence=_number(merged, prefix, "confidence", confidence, lambda v: 0 < v < 1, UNIT_INTERVAL),
+        detect_frames=_integer(merged, prefix, "detect_frames", 1, minimum=1),
+        clear_after=_number(merged, prefix, "clear_after", 10, lambda v: v >= 0, "zero or positive"),
+        stale_after=_number(merged, prefix, "stale_after", 15, lambda v: v > 0, "greater than 0"),
+    )
+
+
+def load_config(path: str) -> AppConfig:
+    """Load and validate the YAML file. Errors never echo passwords or URLs."""
+    with open(path, encoding="utf-8") as handle:
+        raw = yaml.safe_load(handle)
+    if not isinstance(raw, dict):
+        raise ValueError("the configuration must be a YAML mapping")
+    dvr_raw, mqtt_raw, det_raw, log_raw = (_section(raw, key) for key in ("dvr", "mqtt", "detector", "logging"))
+
+    dvr = DvrConfig(
+        host=_text(dvr_raw, "dvr.", "host"),
+        username=_text(dvr_raw, "dvr.", "username"),
+        password=_text(dvr_raw, "dvr.", "password"),
+        rtsp_url=_text(dvr_raw, "dvr.", "rtsp_url", DEFAULT_RTSP_URL),
+        rtsp_transport=_text(dvr_raw, "dvr.", "rtsp_transport", "tcp"),
+        subtype=_integer(dvr_raw, "dvr.", "subtype", 1),
+    )
+    if dvr.rtsp_transport not in ("tcp", "udp"):
+        raise ValueError("'dvr.rtsp_transport' must be 'tcp' or 'udp'")
+    try:
+        dvr.rtsp_url.format(username="", password="", host="", channel=1, subtype=0)
+    except (KeyError, IndexError, ValueError):
+        raise ValueError("'dvr.rtsp_url' is not a valid template") from None
+
+    mqtt_cfg = MqttConfig(
+        host=_text(mqtt_raw, "mqtt.", "host", "localhost"),
+        port=_integer(mqtt_raw, "mqtt.", "port", 1883, minimum=1),
+        username=_text(mqtt_raw, "mqtt.", "username", None),
+        password=_text(mqtt_raw, "mqtt.", "password", None),
+        client_id=_text(mqtt_raw, "mqtt.", "client_id", "person-detector"),
+        base_topic=_text(mqtt_raw, "mqtt.", "base_topic", "person_detector").strip("/"),
+        discovery_prefix=_text(mqtt_raw, "mqtt.", "discovery_prefix", "homeassistant").strip("/"),
+        ha_status_topic=_text(mqtt_raw, "mqtt.", "ha_status_topic", "homeassistant/status"),
+    )
+    detector_cfg = DetectorConfig(
+        model_param=_text(det_raw, "detector.", "model_param", "/opt/person-detector/model/model.ncnn.param"),
+        model_bin=_text(det_raw, "detector.", "model_bin", "/opt/person-detector/model/model.ncnn.bin"),
+        input_size=_integer(det_raw, "detector.", "input_size", 320, minimum=32),
+        threads=_integer(det_raw, "detector.", "threads", 2, minimum=1),
+        confidence=_number(det_raw, "detector.", "confidence", 0.5, lambda v: 0 < v < 1, UNIT_INTERVAL),
+        nms_iou=_number(det_raw, "detector.", "nms_iou", 0.45, lambda v: 0 < v < 1, UNIT_INTERVAL),
+    )
+    level = (_text(log_raw, "logging.", "level", "INFO") or "").upper()
+    if level not in LOG_LEVELS:
+        raise ValueError("'logging.level' must be DEBUG, INFO, WARNING or ERROR")
+    logging_cfg = LoggingConfig(
+        file=_text(log_raw, "logging.", "file", "/var/log/person-detector/person-detector.log"),
+        level=level,
+        stats_interval=_number(log_raw, "logging.", "stats_interval", 3600, lambda v: v >= 0, "zero or positive"),
+    )
+
+    defaults = _section(raw, "defaults")
+    raw_cameras = raw.get("cameras")
+    if not isinstance(raw_cameras, list) or not raw_cameras:
+        raise ValueError("at least one camera must be listed under 'cameras'")
+    cameras = [_camera(entry, i, defaults, detector_cfg.confidence) for i, entry in enumerate(raw_cameras)]
+    ids = [camera.id for camera in cameras]
+    duplicates = sorted({cid for cid in ids if ids.count(cid) > 1})
+    if duplicates:
+        raise ValueError(f"duplicate camera id(s): {', '.join(duplicates)}")
+    if not any(camera.enabled for camera in cameras):
+        raise ValueError("no camera is enabled")
+    return AppConfig(dvr, mqtt_cfg, detector_cfg, logging_cfg, cameras)
+
+
+# ----------------------------------------------------------------------- helpers
+
+def build_rtsp_url(dvr: DvrConfig, camera: CameraConfig) -> str:
+    """Return the RTSP URL of a camera. It contains the password: never log it."""
+    return dvr.rtsp_url.format(username=dvr.username, password=dvr.password,
+                               host=dvr.host, channel=camera.channel, subtype=dvr.subtype)
+
+
+def scale_filter(size: int, fps: float | None) -> str:
+    """ffmpeg filter chain: optional frame rate, then letterbox to size x size."""
+    steps = [f"scale={size}:{size}:force_original_aspect_ratio=decrease",
+             f"pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color={LETTERBOX_COLOR}"]
+    if fps is not None:
+        steps.insert(0, f"fps={fps:g}")
+    return ",".join(steps)
+
+
+def redact(text: str, secrets: Iterable[str]) -> str:
+    """Replace every secret (password, full RTSP URL) by asterisks."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    return text
+
+
+def _kill_quietly(proc: subprocess.Popen) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _read_exact(stream: IO[bytes] | None, size: int) -> bytearray | None:
+    """Read exactly size bytes; None means end of stream or a read error."""
+    if stream is None:
+        return None
+    buf = bytearray()
+    try:
+        while len(buf) < size:
+            chunk = stream.read(size - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+    except (OSError, ValueError):
+        return None
+    return buf
+
+
+def _nms(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float) -> list[int]:
+    """Greedy non-maximum suppression; returns the kept indices, best score first."""
+    areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    order = scores.argsort()[::-1]
+    kept: list[int] = []
+    while order.size:
+        best, rest = int(order[0]), order[1:]
+        kept.append(best)
+        width = np.clip(np.minimum(boxes[best, 2], boxes[rest, 2]) - np.maximum(boxes[best, 0], boxes[rest, 0]), 0, None)
+        height = np.clip(np.minimum(boxes[best, 3], boxes[rest, 3]) - np.maximum(boxes[best, 1], boxes[rest, 1]), 0, None)
+        inter = width * height
+        iou = inter / np.maximum(areas[best] + areas[rest] - inter, 1e-9)
+        order = rest[iou <= iou_threshold]
+    return kept
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def setup_logging(cfg: LoggingConfig, to_stderr: bool = False) -> None:
+    """Write log lines to the log file (or to stderr in test-image mode)."""
+    if to_stderr:
+        handler: logging.Handler = logging.StreamHandler(sys.stderr)
+    else:
+        os.makedirs(os.path.dirname(cfg.file) or ".", exist_ok=True)
+        # WatchedFileHandler reopens the file after logrotate moves it.
+        handler = logging.handlers.WatchedFileHandler(cfg.file, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    root = logging.getLogger()
+    root.addHandler(handler)
+    root.setLevel(cfg.level)
+
+
+class FrameQueue:
+    """Latest pending frame per camera; a newer frame replaces an unprocessed older one."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._pending: dict[str, tuple[CameraConfig, np.ndarray]] = {}
+
+    def put(self, camera: CameraConfig, frame: np.ndarray) -> None:
+        with self._condition:
+            self._pending[camera.id] = (camera, frame)
+            self._condition.notify()
+
+    def take_pass(self, timeout: float) -> list[tuple[CameraConfig, np.ndarray]]:
+        """Wait up to timeout for work, then return one frame per camera (one round-robin pass)."""
+        with self._condition:
+            if not self._pending:
+                self._condition.wait(timeout)
+            batch = list(self._pending.values())
+            self._pending.clear()
+        return batch
+
+
+# ------------------------------------------------------------------ frame source
+
+class CameraReader(threading.Thread):
+    """Decodes one camera with ffmpeg and reconnects with exponential backoff."""
+
+    def __init__(self, camera: CameraConfig, url: str, secrets: Iterable[str], transport: str,
+                 size: int, on_frame: Callable[[CameraConfig, np.ndarray], None]) -> None:
+        super().__init__(name=f"reader-{camera.id}", daemon=True)
+        self.camera = camera
+        self.last_frame_time = time.monotonic()  # creation time counts until the first frame
+        self._label = f"camera {camera.id} (channel {camera.channel})"
+        self._secrets = tuple(sorted(secrets, key=len, reverse=True))
+        self._size = size
+        self._frame_bytes = size * size * 3
+        self._on_frame = on_frame
+        self._cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                     "-rtsp_transport", transport, "-timeout", FFMPEG_TIMEOUT_US,
+                     "-i", url, "-an", "-vf", scale_filter(size, camera.fps),
+                     "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=5)
+        self._stderr_thread: threading.Thread | None = None
+        self._backoff = BACKOFF_MIN
+        self._streamed = False
+        self._outage_since: float | None = None
+        self._last_outage_log = 0.0
+
+    def run(self) -> None:
+        logger.info("%s: started at %g fps", self._label, self.camera.fps)
+        while not self._stop_event.is_set():
+            proc = self._start_process()
+            if proc is not None:
+                self._read_frames(proc)
+            self._finish_process()
+            if self._stop_event.is_set():
+                break
+            self._on_stream_failed()
+            if self._stop_event.wait(self._backoff):
+                break
+            self._backoff = min(self._backoff * 2, BACKOFF_MAX)
+        self._finish_process()
+
+    def stop(self) -> None:
+        """Stop the thread; ffmpeg is killed so that a blocked read returns."""
+        with self._lock:
+            self._stop_event.set()
+            proc = self._proc
+        if proc is not None:
+            _kill_quietly(proc)
+
+    def kill_stream(self) -> None:
+        """Kill the current ffmpeg process; the thread then reconnects."""
+        with self._lock:
+            proc = self._proc
+        if proc is not None:
+            _kill_quietly(proc)
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def _start_process(self) -> subprocess.Popen | None:
+        self._stderr_lines.clear()
+        try:
+            proc = subprocess.Popen(self._cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, bufsize=0)
+        except OSError as exc:
+            self._stderr_lines.append(f"cannot start ffmpeg: {exc}")
+            return None
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True)
+        self._stderr_thread.start()
+        with self._lock:
+            self._proc = proc
+            if self._stop_event.is_set():  # stop() ran before the process was registered
+                _kill_quietly(proc)
+        return proc
+
+    def _drain_stderr(self, proc: subprocess.Popen) -> None:
+        """Keep the last stderr lines so that ffmpeg never blocks on a full pipe."""
+        try:
+            for raw in iter(proc.stderr.readline, b""):
+                line = redact(raw.decode("utf-8", "replace").strip(), self._secrets)
+                if line:
+                    self._stderr_lines.append(line)
+        except (OSError, ValueError):
+            pass
+
+    def _read_frames(self, proc: subprocess.Popen) -> None:
+        while not self._stop_event.is_set():
+            buf = _read_exact(proc.stdout, self._frame_bytes)
+            if buf is None:
+                return
+            frame = np.frombuffer(buf, dtype=np.uint8).reshape(self._size, self._size, 3)
+            self._note_frame()
+            self._on_frame(self.camera, frame)
+            self.last_frame_time = time.monotonic()
+
+    def _note_frame(self) -> None:
+        """Log the first frame and the end of an outage; reset the reconnection backoff."""
+        self._backoff = BACKOFF_MIN
+        if not self._streamed:
+            self._streamed = True
+            self._outage_since = None
+            logger.info("%s: streaming", self._label)
+        elif self._outage_since is not None:
+            downtime = int(time.monotonic() - self._outage_since)
+            self._outage_since = None
+            logger.info("%s: stream restored after %d s", self._label, downtime)
+
+    def _on_stream_failed(self) -> None:
+        """Warn once per outage, then remind every 10 minutes."""
+        now = time.monotonic()
+        if self._outage_since is None:
+            self._outage_since = now
+            self._last_outage_log = now
+            reason = self._stderr_lines[-1] if self._stderr_lines else "no output"
+            logger.warning("%s: stream lost (%s), reconnecting", self._label, reason)
+        elif now - self._last_outage_log >= OUTAGE_REMINDER_S:
+            self._last_outage_log = now
+            minutes = int((now - self._outage_since) // 60)
+            logger.warning("%s: still unavailable for %d min", self._label, minutes)
+
+    def _finish_process(self) -> None:
+        """Make sure the current ffmpeg process has exited and release its pipes."""
+        with self._lock:
+            proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            _kill_quietly(proc)
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=1)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+
+
+# --------------------------------------------------------------------- detector
+
+class PersonDetector:
+    """NCNN runtime wrapper for a YOLO11n model; reports people only (COCO class 0)."""
+
+    def __init__(self, param_path: str, bin_path: str, input_size: int, threads: int) -> None:
+        for path in (param_path, bin_path):
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"model file not found: {path}")
+        self.input_size = input_size
+        self._net = ncnn.Net()
+        # Vulkan must stay off: enabling it segfaults on the target Raspberry Pi.
+        # The option has to be set before load_param().
+        self._net.opt.use_vulkan_compute = False
+        self._net.opt.num_threads = threads
+        self._net.load_param(param_path)
+        self._net.load_model(bin_path)
+        self._stats_lock = threading.Lock()
+        self._inference_count = 0
+        self._inference_ms = 0.0
+
+    def detect(self, frame_rgb: np.ndarray, confidence: float, iou: float) -> list[tuple[float, tuple[float, float, float, float]]]:
+        """Return (score, (x1, y1, x2, y2)) for every person, best first, in input pixels."""
+        chw = np.ascontiguousarray(frame_rgb.transpose(2, 0, 1), dtype=np.float32) / 255.0
+        x = np.ascontiguousarray(chw, dtype=np.float32)
+        started = time.perf_counter()
+        with self._net.create_extractor() as ex:
+            ex.input("in0", ncnn.Mat(x))  # x must stay alive until extract() returns
+            out = np.array(ex.extract("out0")[1])
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        with self._stats_lock:
+            self._inference_count += 1
+            self._inference_ms += elapsed_ms
+
+        out = out.reshape(OUTPUT_ROWS, -1)
+        person_scores = out[PERSON_ROW]
+        keep = person_scores >= confidence
+        if not np.any(keep):
+            return []
+        cx, cy, w, h = (out[i, keep] for i in range(4))
+        boxes = np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], axis=1)
+        scores = person_scores[keep]
+        return [(float(scores[i]), tuple(float(v) for v in boxes[i])) for i in _nms(boxes, scores, iou)]
+
+    def take_average_inference_ms(self) -> float:
+        """Mean inference time in ms since the previous call; resets the totals."""
+        with self._stats_lock:
+            count, total = self._inference_count, self._inference_ms
+            self._inference_count, self._inference_ms = 0, 0.0
+        return total / count if count else 0.0
+
+
+# ------------------------------------------------------------------------- MQTT
+
+class MqttPublisher:
+    """paho-mqtt v2 client: keeps the broker connection alive and publishes messages."""
+
+    def __init__(self, cfg: MqttConfig, on_ready: Callable[[], None]) -> None:
+        self.cfg = cfg
+        self._on_ready = on_ready
+        self._connected = False
+        self._was_connected = False
+        self._stopping = False
+        self._client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+                                   client_id=cfg.client_id)
+        if cfg.username:
+            self._client.username_pw_set(cfg.username, cfg.password)
+        self._client.reconnect_delay_set(min_delay=1, max_delay=60)
+        self._client.will_set(self.topic("status"), "offline", qos=1, retain=True)
+        self._client.on_connect = self._handle_connect
+        self._client.on_disconnect = self._handle_disconnect
+        self._client.on_message = self._handle_message
+
+    def topic(self, *parts: str) -> str:
+        """Topic below the base topic, e.g. topic("garage_1", "person")."""
+        return "/".join((self.cfg.base_topic, *parts))
+
+    def start(self) -> None:
+        """Connect in the background so that the app starts even if the broker is down."""
+        self._client.connect_async(self.cfg.host, self.cfg.port, keepalive=60)
+        self._client.loop_start()
+
+    def stop(self) -> None:
+        self._stopping = True
+        self._client.disconnect()
+        self._client.loop_stop()
+
+    def publish(self, topic: str, payload: str | dict[str, Any], retain: bool = False) -> mqtt.MQTTMessageInfo:
+        """QoS 1 publish; dictionaries are sent as JSON. Safe to call from any thread."""
+        if isinstance(payload, dict):
+            payload = json.dumps(payload)
+        return self._client.publish(topic, payload, qos=1, retain=retain)
+
+    def _handle_connect(self, client: Any, userdata: Any, flags: Any, reason_code: Any, properties: Any) -> None:
+        if reason_code.is_failure:
+            logger.warning("MQTT connection refused: %s", reason_code)
+            return
+        verb = "reconnected to" if self._was_connected else "connected to"
+        logger.info("MQTT %s %s:%d", verb, self.cfg.host, self.cfg.port)
+        self._was_connected = True
+        self._connected = True
+        self._client.subscribe(self.cfg.ha_status_topic, qos=1)
+        self.publish(self.topic("status"), "online", retain=True)
+        self._run_on_ready()
+
+    def _handle_disconnect(self, client: Any, userdata: Any, flags: Any, reason_code: Any, properties: Any) -> None:
+        if self._connected and not self._stopping:
+            logger.warning("MQTT disconnected (%s), reconnecting", reason_code)
+        self._connected = False
+
+    def _handle_message(self, client: Any, userdata: Any, message: mqtt.MQTTMessage) -> None:
+        # Home Assistant announces its start on the birth topic: publish everything again.
+        if message.topic == self.cfg.ha_status_topic and message.payload.decode("utf-8", "replace").strip() == "online":
+            self._run_on_ready()
+
+    def _run_on_ready(self) -> None:
+        try:
+            self._on_ready()
+        except Exception:
+            logger.exception("could not publish Home Assistant discovery and states")
+
+
+def discovery_messages(cfg: MqttConfig, camera: CameraConfig) -> list[tuple[str, dict[str, Any]]]:
+    """Home Assistant discovery (topic, payload) pairs for the entities of one camera."""
+    base, cid, prefix = cfg.base_topic, camera.id, cfg.discovery_prefix
+    object_id = f"person_detector_{cid}"
+    common: dict[str, Any] = {
+        "device": {"identifiers": [object_id], "name": f"{camera.name} camera",
+                   "manufacturer": "person-detector", "model": "YOLO11n NCNN", "sw_version": VERSION},
+        "availability": [{"topic": f"{base}/status"}, {"topic": f"{base}/{cid}/availability"}],
+        "availability_mode": "all",
+        "payload_available": "online",
+        "payload_not_available": "offline",
+    }
+    return [
+        (f"{prefix}/binary_sensor/{object_id}/person/config", {
+            "name": "Person", "unique_id": f"{object_id}_person", "device_class": "occupancy",
+            "state_topic": f"{base}/{cid}/person", "payload_on": "ON", "payload_off": "OFF",
+            "json_attributes_topic": f"{base}/{cid}/attributes", **common}),
+        (f"{prefix}/sensor/{object_id}/count/config", {
+            "name": "Person count", "unique_id": f"{object_id}_count",
+            "state_topic": f"{base}/{cid}/count", "state_class": "measurement",
+            "icon": "mdi:account-multiple", **common}),
+        (f"{prefix}/event/{object_id}/person_event/config", {
+            "name": "Person event", "unique_id": f"{object_id}_event",
+            "state_topic": f"{base}/{cid}/event", "event_types": ["detected", "cleared"], **common}),
+    ]
+
+
+# ------------------------------------------------------------------ camera state
+
+class CameraState:
+    """Detection state of one camera; publishes its transitions and values to MQTT."""
+
+    def __init__(self, camera: CameraConfig, mqtt_client: MqttPublisher) -> None:
+        self.camera = camera
+        self._mqtt = mqtt_client
+        self._lock = threading.Lock()
+        self.detected = False
+        self.hits = 0                 # consecutive analysed frames with a person
+        self.last_seen = 0.0          # monotonic time of the last frame with a person
+        self.last_count = 0
+        self.last_score = 0.0
+        self.last_detected_at: str | None = None
+        self.last_cleared_at: str | None = None
+        self.available: bool | None = None
+        self.frames = 0               # statistics, reset every stats interval
+        self.detections = 0
+
+    def _topic(self, suffix: str) -> str:
+        return self._mqtt.topic(self.camera.id, suffix)
+
+    def update(self, count: int, score: float, now: float) -> None:
+        """Feed one analysed frame: number of persons and best score."""
+        with self._lock:
+            self.frames += 1
+            if count > 0:
+                self.detections += 1
+                self.hits += 1
+                self.last_seen = now
+                self.last_score = score
+            else:
+                self.hits = 0
+            if count != self.last_count:
+                self.last_count = count
+                self._mqtt.publish(self._topic("count"), str(count), retain=True)
+            if count > 0 and not self.detected and self.hits >= self.camera.detect_frames:
+                self._set_detected(count)
+
+    def check_clear(self, now: float) -> None:
+        """Report "cleared" once no person has been seen for clear_after seconds."""
+        with self._lock:
+            if self.detected and now - self.last_seen >= self.camera.clear_after:
+                self.detected = False
+                self.last_cleared_at = _now_iso()
+                logger.info("camera %s: cleared after %d s", self.camera.id, int(now - self.last_seen))
+                self._mqtt.publish(self._topic("person"), "OFF", retain=True)
+                self._publish_attributes()
+                self._mqtt.publish(self._topic("event"),
+                                   self._event("cleared", self.last_count, self.last_cleared_at))
+
+    def set_available(self, available: bool) -> None:
+        """Publish the stream availability when it changes."""
+        with self._lock:
+            if available != self.available:
+                self.available = available
+                self._mqtt.publish(self._topic("availability"), "online" if available else "offline", retain=True)
+
+    def publish_snapshot(self) -> None:
+        """Republish the complete current state (after every MQTT connection)."""
+        with self._lock:
+            if self.available is not None:
+                self._mqtt.publish(self._topic("availability"), "online" if self.available else "offline", retain=True)
+            self._mqtt.publish(self._topic("person"), "ON" if self.detected else "OFF", retain=True)
+            self._mqtt.publish(self._topic("count"), str(self.last_count), retain=True)
+            self._publish_attributes()
+
+    def take_counters(self) -> tuple[int, int]:
+        """(frames, detections) since the previous call; resets both."""
+        with self._lock:
+            counters = (self.frames, self.detections)
+            self.frames = 0
+            self.detections = 0
+        return counters
+
+    def _set_detected(self, count: int) -> None:
+        """Caller holds the lock."""
+        self.detected = True
+        self.last_detected_at = _now_iso()
+        logger.info("camera %s: person detected (count=%d, score=%.2f)", self.camera.id, count, self.last_score)
+        self._mqtt.publish(self._topic("person"), "ON", retain=True)
+        self._publish_attributes()
+        self._mqtt.publish(self._topic("event"), self._event("detected", count, self.last_detected_at))
+
+    def _publish_attributes(self) -> None:
+        attributes = {
+            "camera": self.camera.id,
+            "name": self.camera.name,
+            "channel": self.camera.channel,
+            "fps": self.camera.fps,
+            "last_detected": self.last_detected_at,
+            "last_cleared": self.last_cleared_at,
+            "last_score": round(self.last_score, 2),
+        }
+        self._mqtt.publish(self._topic("attributes"), attributes, retain=True)
+
+    def _event(self, event_type: str, count: int, timestamp: str | None) -> dict[str, Any]:
+        return {
+            "event_type": event_type,
+            "camera": self.camera.id,
+            "name": self.camera.name,
+            "count": count,
+            "score": round(self.last_score, 2),
+            "timestamp": timestamp,
+        }
+
+
+# ------------------------------------------------------------------ supervisor
+
+class Monitor:
+    """Owns the stream readers, the detection worker, the MQTT connection and the supervisor loop."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self.cameras = [camera for camera in config.cameras if camera.enabled]
+        self.stop_event = threading.Event()
+        self.frames = FrameQueue()
+        self.mqtt = MqttPublisher(config.mqtt, on_ready=self._publish_all)
+        self.detector = PersonDetector(config.detector.model_param, config.detector.model_bin,
+                                       config.detector.input_size, config.detector.threads)
+        self.states = {camera.id: CameraState(camera, self.mqtt) for camera in self.cameras}
+        self.readers: dict[str, CameraReader] = {}
+        for camera in self.cameras:
+            url = build_rtsp_url(config.dvr, camera)
+            self.readers[camera.id] = CameraReader(camera, url, (url, config.dvr.password),
+                                                   config.dvr.rtsp_transport,
+                                                   config.detector.input_size, self.frames.put)
+        self._last_kick = {camera.id: float("-inf") for camera in self.cameras}
+
+    def run(self) -> int:
+        logger.info("person-detector %s starting with %d camera(s)", VERSION, len(self.cameras))
+        worker = threading.Thread(target=self._detection_loop, name="detector", daemon=True)
+        try:
+            self.mqtt.start()
+            worker.start()
+            for reader in self.readers.values():
+                reader.start()
+            self._supervise()
+        finally:
+            self._shutdown(worker)
+        return 0
+
+    def _publish_all(self) -> None:
+        """Discovery and current state of every camera; runs on each MQTT (re)connection."""
+        for camera in self.cameras:
+            for topic, payload in discovery_messages(self.config.mqtt, camera):
+                self.mqtt.publish(topic, payload, retain=True)
+            self.states[camera.id].publish_snapshot()
+
+    def _detection_loop(self) -> None:
+        while not self.stop_event.is_set():
+            for camera, frame in self.frames.take_pass(timeout=1.0):
+                try:
+                    self._analyse(camera, frame)
+                except Exception:
+                    logger.exception("camera %s (channel %d): detection failed", camera.id, camera.channel)
+
+    def _analyse(self, camera: CameraConfig, frame: np.ndarray) -> None:
+        detections = self.detector.detect(frame, camera.confidence, self.config.detector.nms_iou)
+        best = detections[0][0] if detections else 0.0
+        self.states[camera.id].update(len(detections), best, time.monotonic())
+
+    def _supervise(self) -> None:
+        """Once per second: availability, watchdog restarts and clearing of stale detections."""
+        stats_interval = self.config.logging.stats_interval
+        last_stats = time.monotonic()
+        while not self.stop_event.wait(1.0):
+            now = time.monotonic()
+            for camera in self.cameras:
+                reader = self.readers[camera.id]
+                silent_for = now - reader.last_frame_time
+                self.states[camera.id].set_available(silent_for < camera.stale_after)
+                if (silent_for >= camera.stale_after and reader.is_running()
+                        and now - self._last_kick[camera.id] >= camera.stale_after):
+                    reader.kill_stream()
+                    self._last_kick[camera.id] = now
+                self.states[camera.id].check_clear(now)
+            if stats_interval > 0 and now - last_stats >= stats_interval:
+                self._log_stats()
+                last_stats = now
+
+    def _log_stats(self) -> None:
+        avg_ms = self.detector.take_average_inference_ms()  # one shared detector serves all cameras
+        for camera in self.cameras:
+            frames, detections = self.states[camera.id].take_counters()
+            logger.info("stats %s: frames=%d avg_inference=%.1f ms detections=%d",
+                        camera.id, frames, avg_ms, detections)
+
+    def _shutdown(self, worker: threading.Thread) -> None:
+        logger.info("shutting down")
+        self.stop_event.set()
+        for reader in self.readers.values():
+            reader.stop()
+        for reader in self.readers.values():
+            if reader.is_alive():
+                reader.join(timeout=5)
+        if worker.is_alive():
+            worker.join(timeout=5)
+        try:
+            self.mqtt.publish(self.mqtt.topic("status"), "offline", retain=True).wait_for_publish(timeout=2)
+        except (RuntimeError, ValueError):
+            pass  # broker unreachable: nothing more can be reported
+        self.mqtt.stop()
+        logger.info("stopped")
+
+
+# ------------------------------------------------------------------- entry points
+
+def run_test_image(config: AppConfig, image_path: str) -> int:
+    """Decode one image like a camera frame and print the people found in it."""
+    size = config.detector.input_size
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", os.path.abspath(image_path),
+           "-vf", scale_filter(size, None), "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+    try:
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, check=False)
+    except OSError as exc:
+        logger.error("cannot run ffmpeg: %s", exc)
+        return 1
+    if result.returncode != 0 or len(result.stdout) != size * size * 3:
+        message = result.stderr.decode("utf-8", "replace").strip() or "no frame decoded"
+        logger.error("cannot decode %s: %s", image_path, message)
+        return 1
+    frame = np.frombuffer(result.stdout, dtype=np.uint8).reshape(size, size, 3)
+    try:
+        detector = PersonDetector(config.detector.model_param, config.detector.model_bin,
+                                  size, config.detector.threads)
+    except Exception:
+        logger.exception("cannot load the model")
+        return 1
+    detections = detector.detect(frame, config.detector.confidence, config.detector.nms_iou)
+    print(f"persons: {len(detections)}")
+    for score, (x1, y1, x2, y2) in detections:
+        print(f"  score={score:.2f} box=({round(x1)},{round(y1)},{round(x2)},{round(y2)})")
+    return 0
+
+
+def install_signal_handlers(stop_event: threading.Event) -> None:
+    """Turn SIGTERM and SIGINT into a clean shutdown request."""
+    def request_stop(signum: int, frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Detect people in DVR camera streams and report them to Home Assistant over MQTT.")
+    parser.add_argument("--config", default=DEFAULT_CONFIG,
+                        help="YAML configuration file (default: %(default)s)")
+    parser.add_argument("--test-image", metavar="PATH", help="run the detector on one image and exit")
+    parser.add_argument("--check-config", action="store_true", help="validate the configuration and exit")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        config = load_config(args.config)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)  # the YAML message itself may echo secrets
+        where = f" near line {mark.line + 1}" if mark is not None else ""
+        print(f"configuration error: invalid YAML{where}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError) as exc:
+        print(f"configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.check_config:
+        print("config OK")
+        for camera in config.cameras:
+            state = "enabled" if camera.enabled else "disabled"
+            print(f"  {camera.id}: name={camera.name!r} channel={camera.channel} fps={camera.fps:g} "
+                  f"confidence={camera.confidence:g} ({state})")
+        return 0
+
+    if args.test_image:
+        setup_logging(config.logging, to_stderr=True)
+        return run_test_image(config, args.test_image)
+
+    try:
+        setup_logging(config.logging)
+    except OSError as exc:
+        print(f"cannot open the log file: {exc}", file=sys.stderr)
+        return 1
+    try:
+        monitor = Monitor(config)
+    except Exception:
+        logger.exception("startup failed")
+        return 1
+    install_signal_handlers(monitor.stop_event)
+    try:
+        return monitor.run()
+    except Exception:
+        logger.exception("unexpected error, stopping")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
