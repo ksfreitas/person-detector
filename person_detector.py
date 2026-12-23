@@ -33,7 +33,7 @@ import numpy as np
 import paho.mqtt.client as mqtt
 import yaml
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 DEFAULT_CONFIG = "/opt/person-detector/config.yaml"
 DEFAULT_RTSP_URL = "rtsp://{username}:{password}@{host}/cam/realmonitor?channel={channel}&subtype={subtype}"
 UNIT_INTERVAL = "between 0 and 1 (exclusive)"
@@ -385,6 +385,7 @@ class CameraReader(threading.Thread):
         super().__init__(name=f"reader-{camera.id}", daemon=True)
         self.camera = camera
         self.last_frame_time = time.monotonic()  # creation time counts until the first frame
+        self.process_started = self.last_frame_time  # start of the current ffmpeg process
         self._label = f"camera {camera.id} (channel {camera.channel})"
         self._secrets = tuple(sorted(secrets, key=len, reverse=True))
         self._size = size
@@ -449,6 +450,7 @@ class CameraReader(threading.Thread):
         self._stderr_thread = threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True)
         self._stderr_thread.start()
         with self._lock:
+            self.process_started = time.monotonic()
             self._proc = proc
             if self._stop_event.is_set():  # stop() ran before the process was registered
                 _kill_quietly(proc)
@@ -801,7 +803,6 @@ class Monitor:
             self.readers[camera.id] = CameraReader(camera, url, (url, config.dvr.password),
                                                    config.dvr.rtsp_transport,
                                                    config.detector.input_size, self.frames.put)
-        self._last_kick = {camera.id: float("-inf") for camera in self.cameras}
 
     def run(self) -> int:
         logger.info("person-detector %s starting with %d camera(s)", VERSION, len(self.cameras))
@@ -847,10 +848,10 @@ class Monitor:
                 reader = self.readers[camera.id]
                 silent_for = now - reader.last_frame_time
                 self.states[camera.id].set_available(silent_for < camera.stale_after)
-                if (silent_for >= camera.stale_after and reader.is_running()
-                        and now - self._last_kick[camera.id] >= camera.stale_after):
+                # A new ffmpeg process gets the full stale_after to connect and deliver a frame.
+                stalled_for = now - max(reader.last_frame_time, reader.process_started)
+                if stalled_for >= camera.stale_after and reader.is_running():
                     reader.kill_stream()
-                    self._last_kick[camera.id] = now
                 self.states[camera.id].check_clear(now)
             if stats_interval > 0 and now - last_stats >= stats_interval:
                 self._log_stats()
