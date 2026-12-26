@@ -6,11 +6,12 @@ through the Mosquitto MQTT broker, using MQTT discovery.
 
 Target: Raspberry Pi 4, Ubuntu 24.04, Python 3.12.
 
-For every camera Home Assistant gets three entities:
+For every camera Home Assistant gets four entities:
 
 - `binary_sensor` "Person" (device class `occupancy`)
 - `sensor` "Person count"
 - `event` "Person event" (event types `detected` and `cleared`)
+- `number` "Confidence" (under the device's configuration): detection sensitivity, adjustable
 
 The service recovers by itself from network drops, broker restarts and DVR outages.
 
@@ -18,9 +19,10 @@ The service recovers by itself from network drops, broker restarts and DVR outag
 
 - `person_detector.py` - the application
 - `requirements.txt` - Python dependencies
-- `config.yaml` - your configuration (copied from `config.example.yaml`)
 - `model/` - `model.ncnn.param` and `model.ncnn.bin` (YOLO11n exported to NCNN, input size 320)
 - `venv/` - Python virtual environment
+
+The configuration is `/etc/person-detector/config.yaml` (copied from `config.example.yaml`). It lives outside `/opt` because the service writes to it and must not be able to write to its own code.
 
 ## Model
 
@@ -49,10 +51,9 @@ sudo cp person_detector.py requirements.txt /opt/person-detector/
 sudo cp model.ncnn.param model.ncnn.bin /opt/person-detector/model/
 sudo python3 -m venv /opt/person-detector/venv
 sudo /opt/person-detector/venv/bin/pip install -r /opt/person-detector/requirements.txt
-sudo cp config.example.yaml /opt/person-detector/config.yaml
-sudo chown root:person-detector /opt/person-detector/config.yaml
-sudo chmod 640 /opt/person-detector/config.yaml
-sudoedit /opt/person-detector/config.yaml      # DVR password and cameras
+sudo install -d -o root -g person-detector -m 0770 /etc/person-detector
+sudo install -o root -g person-detector -m 0640 config.example.yaml /etc/person-detector/config.yaml
+sudoedit /etc/person-detector/config.yaml     # DVR password and cameras
 sudo cp person-detector.service /etc/systemd/system/
 sudo cp person-detector.logrotate /etc/logrotate.d/person-detector
 sudo systemctl daemon-reload
@@ -62,6 +63,23 @@ sudo systemctl enable --now person-detector
 If the DVR password contains URL-reserved characters (`@ : / ? # %`), write them
 percent-encoded in the `password` value. The systemd unit creates
 `/var/log/person-detector` itself.
+
+### Upgrading from 1.0.x
+
+The configuration moved from `/opt/person-detector` to `/etc/person-detector`. From the new source directory:
+
+```bash
+sudo install -d -o root -g person-detector -m 0770 /etc/person-detector
+sudo mv /opt/person-detector/config.yaml /etc/person-detector/config.yaml
+sudo cp person_detector.py /opt/person-detector/
+sudo cp person-detector.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart person-detector
+```
+
+If `/opt/person-detector` is a git clone, run `sudo git -C /opt/person-detector pull --ff-only` instead of the `cp person_detector.py` line. The other steps are still needed: pulling does not update the installed unit.
+
+Without these steps a change of confidence in Home Assistant is refused and logged.
 
 ## Configuration
 
@@ -80,6 +98,15 @@ Each camera may override any value from `defaults`. The shipped example monitors
 channel 7 at 2 fps and channels 6 and 8 at 1 fps.
 
 `confidence` is the detection sensitivity, a minimum person score from 0 to 1: lower values detect more (and raise more false alarms), higher values are stricter. Set it under `defaults` or per camera.
+
+### Changing the confidence from Home Assistant
+
+Each camera has a "Confidence" slider (0.01 to 0.99). A new value applies to the next analyzed frames, without a restart, and is saved in the camera's entry of `config.yaml`, adding the key if the camera was using the default. Only that value changes in the file; comments and layout are kept. After the first save the file owner is `person-detector`.
+
+- If the file cannot be saved, the value does not change and the error is logged.
+- Retained command messages are ignored.
+- Other edits made to the file while the service runs are kept, but still need a restart to apply. If an editor already had the file open, saving it overwrites a value changed from Home Assistant in the meantime.
+- Anyone allowed to publish on the broker can change the value, including to one that practically disables detection: protect the broker with credentials and access control.
 
 ## Hardware acceleration
 
@@ -115,6 +142,8 @@ NCNN and would need another backend.
 | `<base>/<id>/person` | `ON` / `OFF` | yes |
 | `<base>/<id>/count` | number of people in the frame | yes |
 | `<base>/<id>/attributes` | JSON: camera, name, channel, fps, last_detected, last_cleared, last_score | yes |
+| `<base>/<id>/confidence` | confidence in force, for example `0.5` | yes |
+| `<base>/<id>/confidence/set` | command: number from 0.01 to 0.99 (retained messages are ignored) | no |
 | `<base>/<id>/event` | JSON: event_type (`detected`/`cleared`), camera, name, count, score, timestamp | no |
 
 Discovery messages are published under `homeassistant/` on every connection and
@@ -123,21 +152,29 @@ whenever Home Assistant announces `online` on `homeassistant/status`.
 ## Command line
 
 ```bash
-/opt/person-detector/venv/bin/python person_detector.py --check-config
-/opt/person-detector/venv/bin/python person_detector.py --test-image frame.jpg
+sudo /opt/person-detector/venv/bin/python /opt/person-detector/person_detector.py --check-config
+sudo /opt/person-detector/venv/bin/python /opt/person-detector/person_detector.py --test-image frame.jpg
 ```
 
 - `--check-config` validates the file and prints one summary line per camera.
 - `--test-image PATH` decodes one image like a camera frame, prints the number
-  of people and each score and box (in the 320x320 input space), and exits.
+  of people and each score and box (in the 320x320 input space), and exits. It uses `detector.confidence`, not the per-camera values.
 - `--config PATH` selects another configuration file.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
+```
+
+They need the packages of `requirements.txt` (`ncnn` may be missing) and no camera, broker or model.
 
 ## Logs
 
 - Log file: `/var/log/person-detector/person-detector.log`, rotated weekly
   (or at 5 MB) and kept for four compressed copies by `person-detector.logrotate`.
 - Logging is quiet: person detected and cleared transitions, stream lost and
-  restored (with the outage duration), MQTT connection changes, start and stop,
+  restored (with the outage duration), MQTT connection changes, confidence changes, start and stop,
   and one statistics line per camera every `stats_interval` seconds.
 - Nothing is logged per frame. The RTSP URL and password are never logged.
 
@@ -146,4 +183,4 @@ whenever Home Assistant announces `online` on `homeassistant/status`.
 `person-detector.service` runs the app as the `person-detector` user with
 `Restart=always`. It starts after the network is online and after Mosquitto.
 Stream and broker failures are retried with a backoff of 2 s doubling up to 60 s,
-and a stalled stream is restarted by the watchdog. The unit also adds the `render` and `video` groups (GPU access) and keeps the GPU shader cache in `/var/cache/person-detector`.
+and a stalled stream is restarted by the watchdog. The unit also adds the `render` and `video` groups (GPU access) and keeps the GPU shader cache in `/var/cache/person-detector`. The unit lets the service write only to `/etc/person-detector`, its log and its shader cache.

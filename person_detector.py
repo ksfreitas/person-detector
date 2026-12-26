@@ -8,18 +8,24 @@ Mosquitto: retained availability, occupancy, count and attributes topics, plus
 a non-retained event for every detected / cleared transition. Home Assistant
 discovery is published on every connection, so the entities appear automatically.
 
+The confidence of each camera can be changed from Home Assistant; the new value
+is applied at once and saved in the configuration file.
+
 Modes: run as a service (default), --check-config, and --test-image PATH.
 """
 
 import argparse
+import contextlib
 import json
 import logging
 import logging.handlers
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -33,10 +39,15 @@ import numpy as np
 import paho.mqtt.client as mqtt
 import yaml
 
-VERSION = "1.0.1"
-DEFAULT_CONFIG = "/opt/person-detector/config.yaml"
+VERSION = "1.1.0"
+DEFAULT_CONFIG = "/etc/person-detector/config.yaml"
 DEFAULT_RTSP_URL = "rtsp://{username}:{password}@{host}/cam/realmonitor?channel={channel}&subtype={subtype}"
 UNIT_INTERVAL = "between 0 and 1 (exclusive)"
+CONFIDENCE_MIN = 0.01         # limits of the Home Assistant "Confidence" number
+CONFIDENCE_MAX = 0.99
+MQTT_PREFIX = "mqtt."         # section prefixes used in configuration error messages
+DETECTOR_PREFIX = "detector."
+LOGGING_PREFIX = "logging."
 CAMERA_ID_RE = re.compile(r"[a-z0-9_]+")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 PERSON_ROW = 4              # row of COCO class 0 ("person") in the (84, N) output
@@ -73,6 +84,10 @@ class MqttConfig:
     base_topic: str
     discovery_prefix: str
     ha_status_topic: str
+
+    def topic(self, *parts: str) -> str:
+        """Topic below the base topic, e.g. topic("garage_1", "person")."""
+        return "/".join((self.base_topic, *parts))
 
 
 @dataclass(frozen=True)
@@ -204,33 +219,33 @@ def load_config(path: str) -> AppConfig:
         raise ValueError("'dvr.rtsp_url' is not a valid template") from None
 
     mqtt_cfg = MqttConfig(
-        host=_text(mqtt_raw, "mqtt.", "host", "localhost"),
-        port=_integer(mqtt_raw, "mqtt.", "port", 1883, minimum=1),
-        username=_text(mqtt_raw, "mqtt.", "username", None),
-        password=_text(mqtt_raw, "mqtt.", "password", None),
-        client_id=_text(mqtt_raw, "mqtt.", "client_id", "person-detector"),
-        base_topic=_text(mqtt_raw, "mqtt.", "base_topic", "person_detector").strip("/"),
-        discovery_prefix=_text(mqtt_raw, "mqtt.", "discovery_prefix", "homeassistant").strip("/"),
-        ha_status_topic=_text(mqtt_raw, "mqtt.", "ha_status_topic", "homeassistant/status"),
+        host=_text(mqtt_raw, MQTT_PREFIX, "host", "localhost"),
+        port=_integer(mqtt_raw, MQTT_PREFIX, "port", 1883, minimum=1),
+        username=_text(mqtt_raw, MQTT_PREFIX, "username", None),
+        password=_text(mqtt_raw, MQTT_PREFIX, "password", None),
+        client_id=_text(mqtt_raw, MQTT_PREFIX, "client_id", "person-detector"),
+        base_topic=_text(mqtt_raw, MQTT_PREFIX, "base_topic", "person_detector").strip("/"),
+        discovery_prefix=_text(mqtt_raw, MQTT_PREFIX, "discovery_prefix", "homeassistant").strip("/"),
+        ha_status_topic=_text(mqtt_raw, MQTT_PREFIX, "ha_status_topic", "homeassistant/status"),
     )
     detector_cfg = DetectorConfig(
-        model_param=_text(det_raw, "detector.", "model_param", "/opt/person-detector/model/model.ncnn.param"),
-        model_bin=_text(det_raw, "detector.", "model_bin", "/opt/person-detector/model/model.ncnn.bin"),
-        input_size=_integer(det_raw, "detector.", "input_size", 320, minimum=32),
-        threads=_integer(det_raw, "detector.", "threads", 2, minimum=1),
-        device=(_text(det_raw, "detector.", "device", "cpu") or "").strip().lower(),
-        confidence=_number(det_raw, "detector.", "confidence", 0.5, lambda v: 0 < v < 1, UNIT_INTERVAL),
-        nms_iou=_number(det_raw, "detector.", "nms_iou", 0.45, lambda v: 0 < v < 1, UNIT_INTERVAL),
+        model_param=_text(det_raw, DETECTOR_PREFIX, "model_param", "/opt/person-detector/model/model.ncnn.param"),
+        model_bin=_text(det_raw, DETECTOR_PREFIX, "model_bin", "/opt/person-detector/model/model.ncnn.bin"),
+        input_size=_integer(det_raw, DETECTOR_PREFIX, "input_size", 320, minimum=32),
+        threads=_integer(det_raw, DETECTOR_PREFIX, "threads", 2, minimum=1),
+        device=(_text(det_raw, DETECTOR_PREFIX, "device", "cpu") or "").strip().lower(),
+        confidence=_number(det_raw, DETECTOR_PREFIX, "confidence", 0.5, lambda v: 0 < v < 1, UNIT_INTERVAL),
+        nms_iou=_number(det_raw, DETECTOR_PREFIX, "nms_iou", 0.45, lambda v: 0 < v < 1, UNIT_INTERVAL),
     )
     if not DEVICE_RE.fullmatch(detector_cfg.device):
         raise ValueError("'detector.device' must be cpu, auto, vulkan or vulkan:N")
-    level = (_text(log_raw, "logging.", "level", "INFO") or "").upper()
+    level = (_text(log_raw, LOGGING_PREFIX, "level", "INFO") or "").upper()
     if level not in LOG_LEVELS:
         raise ValueError("'logging.level' must be DEBUG, INFO, WARNING or ERROR")
     logging_cfg = LoggingConfig(
-        file=_text(log_raw, "logging.", "file", "/var/log/person-detector/person-detector.log"),
+        file=_text(log_raw, LOGGING_PREFIX, "file", "/var/log/person-detector/person-detector.log"),
         level=level,
-        stats_interval=_number(log_raw, "logging.", "stats_interval", 3600, lambda v: v >= 0, "zero or positive"),
+        stats_interval=_number(log_raw, LOGGING_PREFIX, "stats_interval", 3600, lambda v: v >= 0, "zero or positive"),
     )
 
     defaults = _section(raw, "defaults")
@@ -245,6 +260,132 @@ def load_config(path: str) -> AppConfig:
     if not any(camera.enabled for camera in cameras):
         raise ValueError("no camera is enabled")
     return AppConfig(dvr, mqtt_cfg, detector_cfg, logging_cfg, cameras)
+
+
+# ------------------------------------------------------- configuration updates
+
+def parse_confidence(payload: str) -> float | None:
+    """Value of a confidence command, rounded to two decimals; None if it is invalid."""
+    try:
+        value = float(payload)
+    except ValueError:
+        return None
+    if not CONFIDENCE_MIN <= value <= CONFIDENCE_MAX:  # also rejects NaN
+        return None
+    return round(value, 2)
+
+
+def _mapping_pair(node: yaml.Node | None, key: str) -> tuple[yaml.Node, yaml.Node] | None:
+    """(key node, value node) of key in a mapping node; the last one wins, as when loading."""
+    found = None
+    if isinstance(node, yaml.MappingNode):
+        for key_node, value_node in node.value:
+            if isinstance(key_node, yaml.ScalarNode) and key_node.value == key:
+                found = (key_node, value_node)
+    return found
+
+
+def _camera_node(data: Any, root: yaml.Node | None, camera_id: str) -> tuple[int, yaml.MappingNode]:
+    """Position and node of a camera, matching ids as load_config resolves them."""
+    cameras = data.get("cameras") if isinstance(data, dict) else None
+    pair = _mapping_pair(root, "cameras")
+    if isinstance(cameras, list) and pair and isinstance(pair[1], yaml.SequenceNode):
+        for index, (camera, node) in enumerate(zip(cameras, pair[1].value)):
+            if isinstance(camera, dict) and str(camera.get("id")) == camera_id:
+                return index, node
+    raise ValueError(f"camera '{camera_id}' is not in the configuration file")
+
+
+def _write_confidence(text: str, entry: yaml.MappingNode, number: str) -> str:
+    """text with number as the confidence of the camera mapping entry."""
+    pair = _mapping_pair(entry, "confidence")
+    if pair is not None:
+        key_node, value_node = pair
+        start, end = value_node.start_mark.index, value_node.end_mark.index
+        if start == end:  # "confidence:" without a value: write right after the colon
+            start = end = text.index(":", key_node.end_mark.index) + 1
+            number = f" {number}"
+        return f"{text[:start]}{number}{text[end:]}"
+    first_key = entry.value[0][0]
+    newline = "\r\n" if "\r\n" in text else "\n"
+    id_pair = _mapping_pair(entry, "id")
+    # An id from a merge key or an alias is written elsewhere in the file: it marks no place here.
+    if id_pair is None or id_pair[1].start_mark.index < id_pair[0].end_mark.index:
+        start = first_key.start_mark.index
+        separator = ", " if entry.flow_style else newline + " " * first_key.start_mark.column
+        return f"{text[:start]}confidence: {number}{separator}{text[start:]}"
+    id_end = id_pair[1].end_mark.index
+    if entry.flow_style:
+        return f"{text[:id_end]}, confidence: {number}{text[id_end:]}"
+    # A new line below the id, aligned with the other keys of this camera.
+    line = f"{' ' * first_key.start_mark.column}confidence: {number}"
+    line_end = text.find("\n", id_end)
+    if line_end < 0:
+        return f"{text}{newline}{line}"
+    return f"{text[:line_end + 1]}{line}{newline}{text[line_end + 1:]}"
+
+
+def replace_confidence(text: str, camera_id: str, value: float) -> str:
+    """Return the configuration text with the confidence of one camera set to value.
+
+    Only that value changes, so comments, order and layout survive. The result is parsed
+    and compared with the original before it is returned. Errors never quote the file,
+    which holds passwords.
+    """
+    try:
+        expected = yaml.safe_load(text)
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        raise ValueError("the configuration file is not valid YAML") from None
+    index, entry = _camera_node(expected, root, camera_id)
+    new_text = _write_confidence(text, entry, f"{value:g}")
+
+    # A new dict: anchors and merge keys make safe_load share objects between entries.
+    expected["cameras"][index] = {**expected["cameras"][index], "confidence": value}
+    try:
+        only_the_value_changed = yaml.safe_load(new_text) == expected
+    except yaml.YAMLError:
+        only_the_value_changed = False
+    if not only_the_value_changed:
+        raise ValueError(f"cannot set the confidence of camera '{camera_id}' without changing other settings")
+    return new_text
+
+
+def save_confidence(path: str, camera_id: str, value: float) -> None:
+    """Atomically rewrite the confidence of one camera in the configuration file.
+
+    The new file keeps the group and mode of the old one and is never more readable than
+    it. Raises OSError or ValueError, leaving the file untouched.
+    """
+    target = os.path.realpath(path)
+    with open(target, encoding="utf-8", newline="") as handle:
+        info = os.fstat(handle.fileno())
+        text = handle.read()
+    new_text = replace_confidence(text, camera_id, value)
+    if new_text == text:
+        return
+    directory = os.path.dirname(target)
+    descriptor, temporary = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=directory)  # mode 0600
+    try:
+        with open(descriptor, "w", encoding="utf-8", newline="") as handle:
+            handle.write(new_text)
+            handle.flush()
+            with contextlib.suppress(PermissionError):  # not a member of that group
+                os.fchown(handle.fileno(), -1, info.st_gid)
+            os.fchmod(handle.fileno(), stat.S_IMODE(info.st_mode))
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+    # The file is already replaced: a failure to flush the directory is not a failed save.
+    with contextlib.suppress(OSError):
+        directory_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
 
 
 # ----------------------------------------------------------------------- helpers
@@ -582,9 +723,12 @@ class PersonDetector:
 class MqttPublisher:
     """paho-mqtt v2 client: keeps the broker connection alive and publishes messages."""
 
-    def __init__(self, cfg: MqttConfig, on_ready: Callable[[], None]) -> None:
+    def __init__(self, cfg: MqttConfig, on_ready: Callable[[], None], command_topics: Iterable[str] = (),
+                 on_command: Callable[[str, str], None] | None = None) -> None:
         self.cfg = cfg
         self._on_ready = on_ready
+        self._command_topics = tuple(command_topics)
+        self._on_command = on_command
         self._connected = False
         self._was_connected = False
         self._stopping = False
@@ -600,7 +744,7 @@ class MqttPublisher:
 
     def topic(self, *parts: str) -> str:
         """Topic below the base topic, e.g. topic("garage_1", "person")."""
-        return "/".join((self.cfg.base_topic, *parts))
+        return self.cfg.topic(*parts)
 
     def start(self) -> None:
         """Connect in the background so that the app starts even if the broker is down."""
@@ -627,6 +771,8 @@ class MqttPublisher:
         self._was_connected = True
         self._connected = True
         self._client.subscribe(self.cfg.ha_status_topic, qos=1)
+        for topic in self._command_topics:
+            self._client.subscribe(topic, qos=1)
         self.publish(self.topic("status"), "online", retain=True)
         self._run_on_ready()
 
@@ -636,9 +782,21 @@ class MqttPublisher:
         self._connected = False
 
     def _handle_message(self, client: Any, userdata: Any, message: mqtt.MQTTMessage) -> None:
-        # Home Assistant announces its start on the birth topic: publish everything again.
-        if message.topic == self.cfg.ha_status_topic and message.payload.decode("utf-8", "replace").strip() == "online":
-            self._run_on_ready()
+        payload = message.payload.decode("utf-8", "replace").strip()
+        if message.topic == self.cfg.ha_status_topic:
+            # Home Assistant announces its start on the birth topic: publish everything again.
+            if payload == "online":
+                self._run_on_ready()
+        elif message.topic not in self._command_topics:
+            return
+        elif message.retain:
+            # A stored command would override the configuration file on every reconnection.
+            logger.warning("ignoring a retained command on %s", message.topic)
+        elif self._on_command is not None:
+            try:
+                self._on_command(message.topic, payload)
+            except Exception:
+                logger.exception("could not handle the command on %s", message.topic)
 
     def _run_on_ready(self) -> None:
         try:
@@ -671,6 +829,13 @@ def discovery_messages(cfg: MqttConfig, camera: CameraConfig) -> list[tuple[str,
         (f"{prefix}/event/{object_id}/person_event/config", {
             "name": "Person event", "unique_id": f"{object_id}_event",
             "state_topic": f"{base}/{cid}/event", "event_types": ["detected", "cleared"], **common}),
+        (f"{prefix}/number/{object_id}/confidence/config", {
+            "name": "Confidence", "unique_id": f"{object_id}_confidence",
+            "state_topic": f"{base}/{cid}/confidence", "command_topic": f"{base}/{cid}/confidence/set",
+            "min": CONFIDENCE_MIN, "max": CONFIDENCE_MAX, "step": 0.01, "mode": "slider", "retain": False,
+            "entity_category": "config", "icon": "mdi:tune", **common,
+            # Usable while the camera stream is down: only the application has to be online.
+            "availability": [{"topic": f"{base}/status"}]}),
     ]
 
 
@@ -681,6 +846,7 @@ class CameraState:
 
     def __init__(self, camera: CameraConfig, mqtt_client: MqttPublisher) -> None:
         self.camera = camera
+        self.confidence = camera.confidence  # value in force; Home Assistant may change it
         self._mqtt = mqtt_client
         self._lock = threading.Lock()
         self.detected = False
@@ -733,6 +899,16 @@ class CameraState:
                 self.available = available
                 self._mqtt.publish(self._topic("availability"), "online" if available else "offline", retain=True)
 
+    def set_confidence(self, value: float) -> None:
+        """Use a new confidence from the next analyzed frame on and publish it."""
+        with self._lock:
+            self.confidence = value
+            self._publish_confidence()
+
+    def publish_confidence(self) -> None:
+        with self._lock:
+            self._publish_confidence()
+
     def publish_snapshot(self) -> None:
         """Republish the complete current state (after every MQTT connection)."""
         with self._lock:
@@ -741,6 +917,7 @@ class CameraState:
             self._mqtt.publish(self._topic("person"), "ON" if self.detected else "OFF", retain=True)
             self._mqtt.publish(self._topic("count"), str(self.last_count), retain=True)
             self._publish_attributes()
+            self._publish_confidence()
 
     def take_counters(self) -> tuple[int, int]:
         """(frames, detections) since the previous call; resets both."""
@@ -758,6 +935,12 @@ class CameraState:
         self._mqtt.publish(self._topic("person"), "ON", retain=True)
         self._publish_attributes()
         self._mqtt.publish(self._topic("event"), self._event("detected", count, self.last_detected_at))
+
+    def _publish_confidence(self) -> None:
+        """Caller holds the lock."""
+        # The file accepts any value between 0 and 1; Home Assistant rejects one outside the control's range.
+        shown = min(max(self.confidence, CONFIDENCE_MIN), CONFIDENCE_MAX)
+        self._mqtt.publish(self._topic("confidence"), f"{shown:g}", retain=True)
 
     def _publish_attributes(self) -> None:
         attributes = {
@@ -787,12 +970,16 @@ class CameraState:
 class Monitor:
     """Owns the stream readers, the detection worker, the MQTT connection and the supervisor loop."""
 
-    def __init__(self, config: AppConfig) -> None:
+    def __init__(self, config: AppConfig, config_path: str) -> None:
         self.config = config
+        self.config_path = config_path
         self.cameras = [camera for camera in config.cameras if camera.enabled]
         self.stop_event = threading.Event()
         self.frames = FrameQueue()
-        self.mqtt = MqttPublisher(config.mqtt, on_ready=self._publish_all)
+        self._confidence_commands = {config.mqtt.topic(camera.id, "confidence", "set"): camera.id
+                                     for camera in self.cameras}
+        self.mqtt = MqttPublisher(config.mqtt, on_ready=self._publish_all,
+                                  command_topics=self._confidence_commands, on_command=self._set_confidence)
         self.detector = PersonDetector(config.detector.model_param, config.detector.model_bin,
                                        config.detector.input_size, config.detector.threads,
                                        config.detector.device)
@@ -824,6 +1011,34 @@ class Monitor:
             for topic, payload in discovery_messages(self.config.mqtt, camera):
                 self.mqtt.publish(topic, payload, retain=True)
             self.states[camera.id].publish_snapshot()
+        for camera in self.config.cameras:
+            if not camera.enabled:  # an earlier run may have left its "Confidence" control behind
+                for topic, _ in discovery_messages(self.config.mqtt, camera):
+                    if topic.endswith("/confidence/config"):
+                        self.mqtt.publish(topic, "", retain=True)
+
+    def _set_confidence(self, topic: str, payload: str) -> None:
+        """Command from Home Assistant: save the value in the configuration file, then use it."""
+        camera_id = self._confidence_commands.get(topic)
+        if camera_id is None:
+            return
+        state = self.states[camera_id]
+        value = parse_confidence(payload)
+        if value is None:
+            logger.warning("camera %s: invalid confidence %.20r, expected a number from %g to %g",
+                           camera_id, payload, CONFIDENCE_MIN, CONFIDENCE_MAX)
+        elif value != state.confidence:
+            try:
+                save_confidence(self.config_path, camera_id, value)
+            except (OSError, ValueError) as exc:
+                # An expected failure: the log stays quiet, without a traceback.
+                logger.error("camera %s: confidence not changed, cannot save the configuration: %s",  # NOSONAR
+                             camera_id, exc)
+            else:
+                logger.info("camera %s: confidence changed from %g to %g", camera_id, state.confidence, value)
+                state.set_confidence(value)
+                return
+        state.publish_confidence()  # nothing changed: tell Home Assistant the value in force
 
     def _detection_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -834,7 +1049,7 @@ class Monitor:
                     logger.exception("camera %s (channel %d): detection failed", camera.id, camera.channel)
 
     def _analyse(self, camera: CameraConfig, frame: np.ndarray) -> None:
-        detections = self.detector.detect(frame, camera.confidence, self.config.detector.nms_iou)
+        detections = self.detector.detect(frame, self.states[camera.id].confidence, self.config.detector.nms_iou)
         best = detections[0][0] if detections else 0.0
         self.states[camera.id].update(len(detections), best, time.monotonic())
 
@@ -853,7 +1068,7 @@ class Monitor:
                 if stalled_for >= camera.stale_after and reader.is_running():
                     reader.kill_stream()
                 self.states[camera.id].check_clear(now)
-            if stats_interval > 0 and now - last_stats >= stats_interval:
+            if 0 < stats_interval <= now - last_stats:
                 self._log_stats()
                 last_stats = now
 
@@ -893,7 +1108,8 @@ def run_test_image(config: AppConfig, image_path: str) -> int:
         result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, check=False)
     except OSError as exc:
-        logger.error("cannot run ffmpeg: %s", exc)
+        # An expected failure: no traceback needed.
+        logger.error("cannot run ffmpeg: %s", exc)  # NOSONAR
         return 1
     if result.returncode != 0 or len(result.stdout) != size * size * 3:
         message = result.stderr.decode("utf-8", "replace").strip() or "no frame decoded"
@@ -968,7 +1184,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cannot open the log file: {exc}", file=sys.stderr)
         return 1
     try:
-        monitor = Monitor(config)
+        monitor = Monitor(config, args.config)
     except Exception:
         logger.exception("startup failed")
         return 1

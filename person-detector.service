@@ -7,7 +7,7 @@ After=network-online.target mosquitto.service
 Type=simple
 User=person-detector
 Group=person-detector
-ExecStart=/opt/person-detector/venv/bin/python /opt/person-detector/person_detector.py --config /opt/person-detector/config.yaml
+ExecStart=/opt/person-detector/venv/bin/python /opt/person-detector/person_detector.py --config /etc/person-detector/config.yaml
 Restart=always
 RestartSec=5s
 Nice=10
@@ -18,6 +18,8 @@ Environment=MESA_SHADER_CACHE_DIR=/var/cache/person-detector
 SupplementaryGroups=render video
 NoNewPrivileges=yes
 ProtectSystem=strict
+# The service rewrites config.yaml when the confidence is changed from Home Assistant.
+ReadWritePaths=-/etc/person-detector
 ProtectHome=yes
 PrivateTmp=yes
 

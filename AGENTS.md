@@ -14,12 +14,13 @@ Python 3.12, `ncnn`, `numpy`, `paho-mqtt` (>= 2.0), `PyYAML`, and the `ffmpeg` b
 
 - `person_detector.py`: the whole application
 - `config.example.yaml`: documented configuration template (`config.yaml` is local and git-ignored)
+- `tests/`: `unittest` tests
 - `person-detector.service`, `person-detector.logrotate`: deployment files
 - `adr/`: Architecture Decision Records
 
 ## Checking a change
 
-There are no automated tests or linters configured. With the model files available:
+Run `python -m unittest discover -s tests` (no camera, broker or model needed). There is no linter configured. With the model files available:
 
 ```bash
 python person_detector.py --config config.yaml --check-config
@@ -35,6 +36,7 @@ python person_detector.py --config config.yaml --test-image frame.jpg
 - Logging is deliberately quiet: nothing is logged per frame.
 - A change to behaviour, configuration keys or MQTT topics must also update `README.md`, `config.example.yaml` and `CHANGELOG.md`.
 - `VERSION` in `person_detector.py` is published to Home Assistant as `sw_version`.
+- The service rewrites `config.yaml` (`save_confidence`): keep the edit limited to the value, and never give the service write access to `/opt/person-detector`.
 
 ## Conventions
 

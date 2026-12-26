@@ -2,7 +2,7 @@
 
 ## Overview
 
-A single long-running Python process that turns DVR camera streams into Home Assistant entities: person presence, person count and person events. It recovers by itself from network drops, broker restarts and DVR outages.
+A single long-running Python process that turns DVR camera streams into Home Assistant entities: person presence, person count, person events and an adjustable detection confidence. It recovers by itself from network drops, broker restarts and DVR outages.
 
 ## Stack
 
@@ -10,7 +10,7 @@ A single long-running Python process that turns DVR camera streams into Home Ass
 - `ffmpeg` subprocesses for RTSP decoding
 - YOLO11n exported to NCNN, on the CPU or on a Vulkan GPU
 - MQTT (Mosquitto) through `paho-mqtt` 2, with Home Assistant MQTT discovery
-- YAML configuration, systemd service, logrotate
+- YAML configuration (also rewritten by the service), systemd service, logrotate
 
 ## Modules
 
@@ -19,12 +19,13 @@ Everything is in `person_detector.py`.
 | Part | Responsibility |
 | --- | --- |
 | `load_config` and the `*Config` dataclasses | Read and validate the YAML; error messages never echo secrets |
+| `parse_confidence`, `replace_confidence`, `save_confidence` | Change one camera's confidence in the configuration file, atomically and without touching anything else |
 | `CameraReader` | One thread per camera: runs ffmpeg, reads letterboxed RGB frames, reconnects with exponential backoff |
 | `FrameQueue` | Keeps only the latest pending frame of each camera |
 | `PersonDetector` | NCNN inference, person-class filtering and non-maximum suppression |
-| `CameraState` | Per-camera detected/cleared state machine and its MQTT publications |
-| `MqttPublisher`, `discovery_messages` | Broker connection, last will and Home Assistant discovery |
-| `Monitor` | Wires the parts together, runs the detection worker and the supervisor loop, shuts down cleanly |
+| `CameraState` | Per-camera detected/cleared state machine, confidence in force and its MQTT publications |
+| `MqttPublisher`, `discovery_messages` | Broker connection, command subscription, last will and Home Assistant discovery |
+| `Monitor` | Wires the parts together, runs the detection worker and the supervisor loop, handles confidence commands, shuts down cleanly |
 | `main`, `run_test_image` | Command line: service (default), `--check-config`, `--test-image` |
 
 ## Main Flows
@@ -44,6 +45,10 @@ Once per second `Monitor` marks a camera unavailable when no frame arrived for `
 
 On every connection, and when Home Assistant announces `online` on its birth topic, the service publishes discovery and the current state of every camera. The last will marks the application `offline`.
 
+### Confidence change
+
+A command on `<base>/<id>/confidence/set` (retained ones are ignored) is validated, saved in `config.yaml` and only then used by the detection thread and published on `<base>/<id>/confidence`. The file is the single source of truth: only that value is replaced in its text, and it lives in `/etc/person-detector`, the only configuration directory the service can write.
+
 ## CodeAdvisor Conventions
 
 - language: en-US
@@ -54,3 +59,7 @@ On every connection, and when Home Assistant announces `online` on its birth top
 - branch_template: <type>/<short-description>
 - commit_types: feat, bug, hotfix, chore
 - sonarqube_mode: none
+
+## mqtt-adjustable-confidence — 2026-12-26
+
+Home Assistant can change each camera's confidence over MQTT. The service writes the value to `config.yaml`, which moved to `/etc/person-detector`. Public topics are in [api.md](api.md); the decision is recorded in [ADR-001](adr/001-mqtt-adjustable-confidence.md).

@@ -1,4 +1,5 @@
-# person-detector configuration. Copy to config.yaml and adjust.
+# person-detector configuration. Copy to /etc/person-detector/config.yaml and adjust.
+# The service rewrites a camera's "confidence" here when it is changed in Home Assistant.
 dvr:
   host: 192.168.0.2
   username: admin
