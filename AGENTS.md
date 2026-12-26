@@ -36,7 +36,8 @@ python person_detector.py --config config.yaml --test-image frame.jpg
 - Logging is deliberately quiet: nothing is logged per frame.
 - A change to behaviour, configuration keys or MQTT topics must also update `README.md`, `config.example.yaml` and `CHANGELOG.md`.
 - `VERSION` in `person_detector.py` is published to Home Assistant as `sw_version`.
-- The service rewrites `config.yaml` (`save_confidence`): keep the edit limited to the value, and never give the service write access to `/opt/person-detector`.
+- The service rewrites `config.yaml` (`save_setting`): keep the edit limited to the value, and never give the service write access to `/opt/person-detector`.
+- A change of `fps` restarts ffmpeg through `CameraReader.set_fps` and must not be logged as an outage.
 
 ## Conventions
 

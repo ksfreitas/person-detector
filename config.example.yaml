@@ -1,5 +1,5 @@
 # person-detector configuration. Copy to /etc/person-detector/config.yaml and adjust.
-# The service rewrites a camera's "confidence" here when it is changed in Home Assistant.
+# The service rewrites a camera's "confidence" or "fps" here when it is changed in Home Assistant.
 dvr:
   host: 192.168.0.2
   username: admin
@@ -30,7 +30,7 @@ detector:
 
 # Defaults for every camera; each camera may override any of them.
 defaults:
-  fps: 1                # frames analysed per second
+  fps: 1                # frames analyzed per second; greater than 0, at most 10
   confidence: 0.5       # detection sensitivity: minimum person score from 0 to 1; lower = more sensitive (more detections and more false alarms), higher = stricter
   detect_frames: 1      # consecutive frames with a person before reporting "detected"
   clear_after: 10       # seconds without a person before reporting "cleared"

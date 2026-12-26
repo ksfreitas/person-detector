@@ -8,8 +8,8 @@ Mosquitto: retained availability, occupancy, count and attributes topics, plus
 a non-retained event for every detected / cleared transition. Home Assistant
 discovery is published on every connection, so the entities appear automatically.
 
-The confidence of each camera can be changed from Home Assistant; the new value
-is applied at once and saved in the configuration file.
+The confidence and the frame rate (fps) of each camera can be changed from Home
+Assistant; the new value is saved in the configuration file and then applied.
 
 Modes: run as a service (default), --check-config, and --test-image PATH.
 """
@@ -39,12 +39,10 @@ import numpy as np
 import paho.mqtt.client as mqtt
 import yaml
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEFAULT_CONFIG = "/etc/person-detector/config.yaml"
 DEFAULT_RTSP_URL = "rtsp://{username}:{password}@{host}/cam/realmonitor?channel={channel}&subtype={subtype}"
 UNIT_INTERVAL = "between 0 and 1 (exclusive)"
-CONFIDENCE_MIN = 0.01         # limits of the Home Assistant "Confidence" number
-CONFIDENCE_MAX = 0.99
 MQTT_PREFIX = "mqtt."         # section prefixes used in configuration error messages
 DETECTOR_PREFIX = "detector."
 LOGGING_PREFIX = "logging."
@@ -119,6 +117,23 @@ class CameraConfig:
     detect_frames: int
     clear_after: float
     stale_after: float
+
+
+@dataclass(frozen=True)
+class NumberSetting:
+    """A camera setting that Home Assistant can change through a "number" entity."""
+    key: str        # key in the configuration file, CameraConfig attribute and MQTT topic
+    name: str
+    minimum: float
+    maximum: float
+    step: float
+    icon: str
+
+
+NUMBER_SETTINGS = (
+    NumberSetting("confidence", "Confidence", 0.01, 0.99, 0.01, "mdi:tune"),
+    NumberSetting("fps", "FPS", 0.5, 10, 0.5, "mdi:speedometer"),
+)
 
 
 @dataclass(frozen=True)
@@ -264,13 +279,13 @@ def load_config(path: str) -> AppConfig:
 
 # ------------------------------------------------------- configuration updates
 
-def parse_confidence(payload: str) -> float | None:
-    """Value of a confidence command, rounded to two decimals; None if it is invalid."""
+def parse_setting(setting: NumberSetting, payload: str) -> float | None:
+    """Value of a command for a number setting, rounded to two decimals; None if it is invalid."""
     try:
         value = float(payload)
     except ValueError:
         return None
-    if not CONFIDENCE_MIN <= value <= CONFIDENCE_MAX:  # also rejects NaN
+    if not setting.minimum <= value <= setting.maximum:  # also rejects NaN
         return None
     return round(value, 2)
 
@@ -296,13 +311,13 @@ def _camera_node(data: Any, root: yaml.Node | None, camera_id: str) -> tuple[int
     raise ValueError(f"camera '{camera_id}' is not in the configuration file")
 
 
-def _write_confidence(text: str, entry: yaml.MappingNode, number: str) -> str:
-    """text with number as the confidence of the camera mapping entry."""
-    pair = _mapping_pair(entry, "confidence")
+def _write_setting(text: str, entry: yaml.MappingNode, key: str, number: str) -> str:
+    """text with number as the value of key in the camera mapping entry."""
+    pair = _mapping_pair(entry, key)
     if pair is not None:
         key_node, value_node = pair
         start, end = value_node.start_mark.index, value_node.end_mark.index
-        if start == end:  # "confidence:" without a value: write right after the colon
+        if start == end:  # a key without a value: write right after its colon
             start = end = text.index(":", key_node.end_mark.index) + 1
             number = f" {number}"
         return f"{text[:start]}{number}{text[end:]}"
@@ -313,20 +328,20 @@ def _write_confidence(text: str, entry: yaml.MappingNode, number: str) -> str:
     if id_pair is None or id_pair[1].start_mark.index < id_pair[0].end_mark.index:
         start = first_key.start_mark.index
         separator = ", " if entry.flow_style else newline + " " * first_key.start_mark.column
-        return f"{text[:start]}confidence: {number}{separator}{text[start:]}"
+        return f"{text[:start]}{key}: {number}{separator}{text[start:]}"
     id_end = id_pair[1].end_mark.index
     if entry.flow_style:
-        return f"{text[:id_end]}, confidence: {number}{text[id_end:]}"
+        return f"{text[:id_end]}, {key}: {number}{text[id_end:]}"
     # A new line below the id, aligned with the other keys of this camera.
-    line = f"{' ' * first_key.start_mark.column}confidence: {number}"
+    line = f"{' ' * first_key.start_mark.column}{key}: {number}"
     line_end = text.find("\n", id_end)
     if line_end < 0:
         return f"{text}{newline}{line}"
     return f"{text[:line_end + 1]}{line}{newline}{text[line_end + 1:]}"
 
 
-def replace_confidence(text: str, camera_id: str, value: float) -> str:
-    """Return the configuration text with the confidence of one camera set to value.
+def replace_setting(text: str, camera_id: str, key: str, value: float) -> str:
+    """Return the configuration text with one setting of one camera set to value.
 
     Only that value changes, so comments, order and layout survive. The result is parsed
     and compared with the original before it is returned. Errors never quote the file,
@@ -338,21 +353,21 @@ def replace_confidence(text: str, camera_id: str, value: float) -> str:
     except yaml.YAMLError:
         raise ValueError("the configuration file is not valid YAML") from None
     index, entry = _camera_node(expected, root, camera_id)
-    new_text = _write_confidence(text, entry, f"{value:g}")
+    new_text = _write_setting(text, entry, key, f"{value:g}")
 
     # A new dict: anchors and merge keys make safe_load share objects between entries.
-    expected["cameras"][index] = {**expected["cameras"][index], "confidence": value}
+    expected["cameras"][index] = {**expected["cameras"][index], key: value}
     try:
         only_the_value_changed = yaml.safe_load(new_text) == expected
     except yaml.YAMLError:
         only_the_value_changed = False
     if not only_the_value_changed:
-        raise ValueError(f"cannot set the confidence of camera '{camera_id}' without changing other settings")
+        raise ValueError(f"cannot set '{key}' of camera '{camera_id}' without changing other settings")
     return new_text
 
 
-def save_confidence(path: str, camera_id: str, value: float) -> None:
-    """Atomically rewrite the confidence of one camera in the configuration file.
+def save_setting(path: str, camera_id: str, key: str, value: float) -> None:
+    """Atomically rewrite one setting of one camera in the configuration file.
 
     The new file keeps the group and mode of the old one and is never more readable than
     it. Raises OSError or ValueError, leaving the file untouched.
@@ -361,7 +376,7 @@ def save_confidence(path: str, camera_id: str, value: float) -> None:
     with open(target, encoding="utf-8", newline="") as handle:
         info = os.fstat(handle.fileno())
         text = handle.read()
-    new_text = replace_confidence(text, camera_id, value)
+    new_text = replace_setting(text, camera_id, key, value)
     if new_text == text:
         return
     directory = os.path.dirname(target)
@@ -527,18 +542,19 @@ class CameraReader(threading.Thread):
         self.camera = camera
         self.last_frame_time = time.monotonic()  # creation time counts until the first frame
         self.process_started = self.last_frame_time  # start of the current ffmpeg process
+        self.restart_grace_until = 0.0  # a planned restart does not count as silence until then
         self._label = f"camera {camera.id} (channel {camera.channel})"
         self._secrets = tuple(sorted(secrets, key=len, reverse=True))
+        self._url = url
+        self._transport = transport
         self._size = size
         self._frame_bytes = size * size * 3
         self._on_frame = on_frame
-        self._cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-                     "-rtsp_transport", transport, "-timeout", FFMPEG_TIMEOUT_US,
-                     "-i", url, "-an", "-vf", scale_filter(size, camera.fps),
-                     "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
+        self._fps = camera.fps                # frame rate of the next ffmpeg process
+        self._restart_requested = False       # set_fps ran: the current process is being replaced
         self._stderr_lines: deque[str] = deque(maxlen=5)
         self._stderr_thread: threading.Thread | None = None
         self._backoff = BACKOFF_MIN
@@ -547,7 +563,9 @@ class CameraReader(threading.Thread):
         self._last_outage_log = 0.0
 
     def run(self) -> None:
-        logger.info("%s: started at %g fps", self._label, self.camera.fps)
+        with self._lock:
+            fps = self._fps
+        logger.info("%s: started at %g fps", self._label, fps)
         while not self._stop_event.is_set():
             proc = self._start_process()
             if proc is not None:
@@ -555,6 +573,10 @@ class CameraReader(threading.Thread):
             self._finish_process()
             if self._stop_event.is_set():
                 break
+            with self._lock:
+                restarting = self._restart_requested
+            if restarting:  # planned restart for a new frame rate: not an outage, no backoff
+                continue
             self._on_stream_failed()
             if self._stop_event.wait(self._backoff):
                 break
@@ -576,14 +598,36 @@ class CameraReader(threading.Thread):
         if proc is not None:
             _kill_quietly(proc)
 
+    def set_fps(self, fps: float) -> None:
+        """Use a new frame rate. ffmpeg only takes it at start, so the current process is replaced."""
+        now = time.monotonic()
+        with self._lock:
+            self._fps = fps
+            self._restart_requested = True
+            proc = self._proc
+            if now - self.last_frame_time < self.camera.stale_after:  # delivering: allow time to reconnect
+                self.restart_grace_until = now + self.camera.stale_after
+        if proc is not None:
+            _kill_quietly(proc)
+
     def is_running(self) -> bool:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
 
+    def _command(self, fps: float) -> list[str]:
+        """The ffmpeg command at a frame rate. It contains the RTSP URL: never log it."""
+        return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-rtsp_transport", self._transport, "-timeout", FFMPEG_TIMEOUT_US,
+                "-i", self._url, "-an", "-vf", scale_filter(self._size, fps),
+                "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+
     def _start_process(self) -> subprocess.Popen | None:
         self._stderr_lines.clear()
+        with self._lock:
+            fps = self._fps
+            self._restart_requested = False
         try:
-            proc = subprocess.Popen(self._cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            proc = subprocess.Popen(self._command(fps), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, bufsize=0)
         except OSError as exc:
             self._stderr_lines.append(f"cannot start ffmpeg: {exc}")
@@ -593,7 +637,7 @@ class CameraReader(threading.Thread):
         with self._lock:
             self.process_started = time.monotonic()
             self._proc = proc
-            if self._stop_event.is_set():  # stop() ran before the process was registered
+            if self._stop_event.is_set() or self._restart_requested:  # stop() or set_fps() ran before registration
                 _kill_quietly(proc)
         return proc
 
@@ -817,7 +861,7 @@ def discovery_messages(cfg: MqttConfig, camera: CameraConfig) -> list[tuple[str,
         "payload_available": "online",
         "payload_not_available": "offline",
     }
-    return [
+    messages = [
         (f"{prefix}/binary_sensor/{object_id}/person/config", {
             "name": "Person", "unique_id": f"{object_id}_person", "device_class": "occupancy",
             "state_topic": f"{base}/{cid}/person", "payload_on": "ON", "payload_off": "OFF",
@@ -829,14 +873,16 @@ def discovery_messages(cfg: MqttConfig, camera: CameraConfig) -> list[tuple[str,
         (f"{prefix}/event/{object_id}/person_event/config", {
             "name": "Person event", "unique_id": f"{object_id}_event",
             "state_topic": f"{base}/{cid}/event", "event_types": ["detected", "cleared"], **common}),
-        (f"{prefix}/number/{object_id}/confidence/config", {
-            "name": "Confidence", "unique_id": f"{object_id}_confidence",
-            "state_topic": f"{base}/{cid}/confidence", "command_topic": f"{base}/{cid}/confidence/set",
-            "min": CONFIDENCE_MIN, "max": CONFIDENCE_MAX, "step": 0.01, "mode": "slider", "retain": False,
-            "entity_category": "config", "icon": "mdi:tune", **common,
-            # Usable while the camera stream is down: only the application has to be online.
-            "availability": [{"topic": f"{base}/status"}]}),
     ]
+    for setting in NUMBER_SETTINGS:
+        messages.append((f"{prefix}/number/{object_id}/{setting.key}/config", {
+            "name": setting.name, "unique_id": f"{object_id}_{setting.key}",
+            "state_topic": f"{base}/{cid}/{setting.key}", "command_topic": f"{base}/{cid}/{setting.key}/set",
+            "min": setting.minimum, "max": setting.maximum, "step": setting.step, "mode": "slider", "retain": False,
+            "entity_category": "config", "icon": setting.icon, **common,
+            # Usable while the camera stream is down: only the application has to be online.
+            "availability": [{"topic": f"{base}/status"}]}))
+    return messages
 
 
 # ------------------------------------------------------------------ camera state
@@ -846,7 +892,8 @@ class CameraState:
 
     def __init__(self, camera: CameraConfig, mqtt_client: MqttPublisher) -> None:
         self.camera = camera
-        self.confidence = camera.confidence  # value in force; Home Assistant may change it
+        # Values in force; Home Assistant may change them.
+        self.values: dict[str, float] = {s.key: getattr(camera, s.key) for s in NUMBER_SETTINGS}
         self._mqtt = mqtt_client
         self._lock = threading.Lock()
         self.detected = False
@@ -899,15 +946,17 @@ class CameraState:
                 self.available = available
                 self._mqtt.publish(self._topic("availability"), "online" if available else "offline", retain=True)
 
-    def set_confidence(self, value: float) -> None:
-        """Use a new confidence from the next analyzed frame on and publish it."""
+    def set_value(self, setting: NumberSetting, value: float) -> None:
+        """Use a new value from the next analyzed frame on and publish it."""
         with self._lock:
-            self.confidence = value
-            self._publish_confidence()
+            self.values[setting.key] = value
+            self._publish_value(setting)
+            if setting.key == "fps":  # the attributes report the frame rate in force
+                self._publish_attributes()
 
-    def publish_confidence(self) -> None:
+    def publish_value(self, setting: NumberSetting) -> None:
         with self._lock:
-            self._publish_confidence()
+            self._publish_value(setting)
 
     def publish_snapshot(self) -> None:
         """Republish the complete current state (after every MQTT connection)."""
@@ -917,7 +966,8 @@ class CameraState:
             self._mqtt.publish(self._topic("person"), "ON" if self.detected else "OFF", retain=True)
             self._mqtt.publish(self._topic("count"), str(self.last_count), retain=True)
             self._publish_attributes()
-            self._publish_confidence()
+            for setting in NUMBER_SETTINGS:
+                self._publish_value(setting)
 
     def take_counters(self) -> tuple[int, int]:
         """(frames, detections) since the previous call; resets both."""
@@ -936,18 +986,18 @@ class CameraState:
         self._publish_attributes()
         self._mqtt.publish(self._topic("event"), self._event("detected", count, self.last_detected_at))
 
-    def _publish_confidence(self) -> None:
+    def _publish_value(self, setting: NumberSetting) -> None:
         """Caller holds the lock."""
-        # The file accepts any value between 0 and 1; Home Assistant rejects one outside the control's range.
-        shown = min(max(self.confidence, CONFIDENCE_MIN), CONFIDENCE_MAX)
-        self._mqtt.publish(self._topic("confidence"), f"{shown:g}", retain=True)
+        # The file accepts values the control cannot show; Home Assistant rejects one outside its range.
+        shown = min(max(self.values[setting.key], setting.minimum), setting.maximum)
+        self._mqtt.publish(self._topic(setting.key), f"{shown:g}", retain=True)
 
     def _publish_attributes(self) -> None:
         attributes = {
             "camera": self.camera.id,
             "name": self.camera.name,
             "channel": self.camera.channel,
-            "fps": self.camera.fps,
+            "fps": self.values["fps"],
             "last_detected": self.last_detected_at,
             "last_cleared": self.last_cleared_at,
             "last_score": round(self.last_score, 2),
@@ -976,10 +1026,10 @@ class Monitor:
         self.cameras = [camera for camera in config.cameras if camera.enabled]
         self.stop_event = threading.Event()
         self.frames = FrameQueue()
-        self._confidence_commands = {config.mqtt.topic(camera.id, "confidence", "set"): camera.id
-                                     for camera in self.cameras}
+        self._commands = {config.mqtt.topic(camera.id, setting.key, "set"): (camera.id, setting)
+                          for camera in self.cameras for setting in NUMBER_SETTINGS}
         self.mqtt = MqttPublisher(config.mqtt, on_ready=self._publish_all,
-                                  command_topics=self._confidence_commands, on_command=self._set_confidence)
+                                  command_topics=self._commands, on_command=self._handle_command)
         self.detector = PersonDetector(config.detector.model_param, config.detector.model_bin,
                                        config.detector.input_size, config.detector.threads,
                                        config.detector.device)
@@ -1011,34 +1061,39 @@ class Monitor:
             for topic, payload in discovery_messages(self.config.mqtt, camera):
                 self.mqtt.publish(topic, payload, retain=True)
             self.states[camera.id].publish_snapshot()
+        number_suffixes = tuple(f"/{setting.key}/config" for setting in NUMBER_SETTINGS)
         for camera in self.config.cameras:
-            if not camera.enabled:  # an earlier run may have left its "Confidence" control behind
+            if not camera.enabled:  # an earlier run may have left its "number" controls behind
                 for topic, _ in discovery_messages(self.config.mqtt, camera):
-                    if topic.endswith("/confidence/config"):
+                    if topic.endswith(number_suffixes):
                         self.mqtt.publish(topic, "", retain=True)
 
-    def _set_confidence(self, topic: str, payload: str) -> None:
+    def _handle_command(self, topic: str, payload: str) -> None:
         """Command from Home Assistant: save the value in the configuration file, then use it."""
-        camera_id = self._confidence_commands.get(topic)
-        if camera_id is None:
+        command = self._commands.get(topic)
+        if command is None:
             return
+        camera_id, setting = command
         state = self.states[camera_id]
-        value = parse_confidence(payload)
+        value = parse_setting(setting, payload)
         if value is None:
-            logger.warning("camera %s: invalid confidence %.20r, expected a number from %g to %g",
-                           camera_id, payload, CONFIDENCE_MIN, CONFIDENCE_MAX)
-        elif value != state.confidence:
+            logger.warning("camera %s: invalid %s %.20r, expected a number from %g to %g",
+                           camera_id, setting.key, payload, setting.minimum, setting.maximum)
+        elif value != state.values[setting.key]:
             try:
-                save_confidence(self.config_path, camera_id, value)
+                save_setting(self.config_path, camera_id, setting.key, value)
             except (OSError, ValueError) as exc:
                 # An expected failure: the log stays quiet, without a traceback.
-                logger.error("camera %s: confidence not changed, cannot save the configuration: %s",  # NOSONAR
-                             camera_id, exc)
+                logger.error("camera %s: %s not changed, cannot save the configuration: %s",  # NOSONAR
+                             camera_id, setting.key, exc)
             else:
-                logger.info("camera %s: confidence changed from %g to %g", camera_id, state.confidence, value)
-                state.set_confidence(value)
+                logger.info("camera %s: %s changed from %g to %g",
+                            camera_id, setting.key, state.values[setting.key], value)
+                state.set_value(setting, value)
+                if setting.key == "fps":
+                    self.readers[camera_id].set_fps(value)  # ffmpeg restarts at the new rate
                 return
-        state.publish_confidence()  # nothing changed: tell Home Assistant the value in force
+        state.publish_value(setting)  # nothing changed: tell Home Assistant the value in force
 
     def _detection_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -1049,7 +1104,8 @@ class Monitor:
                     logger.exception("camera %s (channel %d): detection failed", camera.id, camera.channel)
 
     def _analyse(self, camera: CameraConfig, frame: np.ndarray) -> None:
-        detections = self.detector.detect(frame, self.states[camera.id].confidence, self.config.detector.nms_iou)
+        confidence = self.states[camera.id].values["confidence"]
+        detections = self.detector.detect(frame, confidence, self.config.detector.nms_iou)
         best = detections[0][0] if detections else 0.0
         self.states[camera.id].update(len(detections), best, time.monotonic())
 
@@ -1062,7 +1118,8 @@ class Monitor:
             for camera in self.cameras:
                 reader = self.readers[camera.id]
                 silent_for = now - reader.last_frame_time
-                self.states[camera.id].set_available(silent_for < camera.stale_after)
+                self.states[camera.id].set_available(
+                    silent_for < camera.stale_after or now < reader.restart_grace_until)
                 # A new ffmpeg process gets the full stale_after to connect and deliver a frame.
                 stalled_for = now - max(reader.last_frame_time, reader.process_started)
                 if stalled_for >= camera.stale_after and reader.is_running():

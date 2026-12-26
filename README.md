@@ -6,12 +6,13 @@ through the Mosquitto MQTT broker, using MQTT discovery.
 
 Target: Raspberry Pi 4, Ubuntu 24.04, Python 3.12.
 
-For every camera Home Assistant gets four entities:
+For every camera Home Assistant gets five entities:
 
 - `binary_sensor` "Person" (device class `occupancy`)
 - `sensor` "Person count"
 - `event` "Person event" (event types `detected` and `cleared`)
 - `number` "Confidence" (under the device's configuration): detection sensitivity, adjustable
+- `number` "FPS" (under the device's configuration): frames analyzed per second, adjustable
 
 The service recovers by itself from network drops, broker restarts and DVR outages.
 
@@ -79,7 +80,7 @@ sudo systemctl restart person-detector
 
 If `/opt/person-detector` is a git clone, run `sudo git -C /opt/person-detector pull --ff-only` instead of the `cp person_detector.py` line. The other steps are still needed: pulling does not update the installed unit.
 
-Without these steps a change of confidence in Home Assistant is refused and logged.
+Without these steps a change of confidence or FPS in Home Assistant is refused and logged.
 
 ## Configuration
 
@@ -99,14 +100,17 @@ channel 7 at 2 fps and channels 6 and 8 at 1 fps.
 
 `confidence` is the detection sensitivity, a minimum person score from 0 to 1: lower values detect more (and raise more false alarms), higher values are stricter. Set it under `defaults` or per camera.
 
-### Changing the confidence from Home Assistant
+### Changing the confidence and FPS from Home Assistant
 
-Each camera has a "Confidence" slider (0.01 to 0.99). A new value applies to the next analyzed frames, without a restart, and is saved in the camera's entry of `config.yaml`, adding the key if the camera was using the default. Only that value changes in the file; comments and layout are kept. After the first save the file owner is `person-detector`.
+Each camera has a "Confidence" slider (0.01 to 0.99) and an "FPS" slider (0.5 to 10, in steps of 0.5). A new confidence applies to the next analyzed frames, without a restart. A new FPS reconnects that camera's stream, so that camera goes a few seconds without analysis; the other cameras are not affected. Both values are saved in the camera's entry of `config.yaml`, adding the key if the camera was using the default. Only that value changes in the file; comments and layout are kept. After the first save the file owner is `person-detector`.
 
 - If the file cannot be saved, the value does not change and the error is logged.
+- An FPS below 0.5 set in the file is shown as 0.5 in Home Assistant; the camera keeps using the value from the file.
 - Retained command messages are ignored.
 - Other edits made to the file while the service runs are kept, but still need a restart to apply. If an editor already had the file open, saving it overwrites a value changed from Home Assistant in the meantime.
-- Anyone allowed to publish on the broker can change the value, including to one that practically disables detection: protect the broker with credentials and access control.
+- Anyone allowed to publish on the broker can change either value, including to one that practically disables detection or to a frame rate that overloads the CPU: protect the broker with credentials and access control.
+
+To choose the FPS, remember that all cameras share one detector: at about 0.2 s per detection, a Raspberry Pi 4 analyzes about 5 frames per second in total, and frames beyond that are dropped. Keep `1 / fps` well below `stale_after` and `clear_after`.
 
 ## Hardware acceleration
 
@@ -144,6 +148,8 @@ NCNN and would need another backend.
 | `<base>/<id>/attributes` | JSON: camera, name, channel, fps, last_detected, last_cleared, last_score | yes |
 | `<base>/<id>/confidence` | confidence in force, for example `0.5` | yes |
 | `<base>/<id>/confidence/set` | command: number from 0.01 to 0.99 (retained messages are ignored) | no |
+| `<base>/<id>/fps` | frame rate in force, limited to 0.5 to 10 (the real rate is in the attributes), for example `2` | yes |
+| `<base>/<id>/fps/set` | command: number from 0.5 to 10 (retained messages are ignored) | no |
 | `<base>/<id>/event` | JSON: event_type (`detected`/`cleared`), camera, name, count, score, timestamp | no |
 
 Discovery messages are published under `homeassistant/` on every connection and
@@ -174,7 +180,7 @@ They need the packages of `requirements.txt` (`ncnn` may be missing) and no came
 - Log file: `/var/log/person-detector/person-detector.log`, rotated weekly
   (or at 5 MB) and kept for four compressed copies by `person-detector.logrotate`.
 - Logging is quiet: person detected and cleared transitions, stream lost and
-  restored (with the outage duration), MQTT connection changes, confidence changes, start and stop,
+  restored (with the outage duration), MQTT connection changes, confidence and FPS changes, start and stop,
   and one statistics line per camera every `stats_interval` seconds.
 - Nothing is logged per frame. The RTSP URL and password are never logged.
 
