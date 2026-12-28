@@ -190,3 +190,8 @@ They need the packages of `requirements.txt` (`ncnn` may be missing) and no came
 `Restart=always`. It starts after the network is online and after Mosquitto.
 Stream and broker failures are retried with a backoff of 2 s doubling up to 60 s,
 and a stalled stream is restarted by the watchdog. The unit also adds the `render` and `video` groups (GPU access) and keeps the GPU shader cache in `/var/cache/person-detector`. The unit lets the service write only to `/etc/person-detector`, its log and its shader cache.
+
+## Support
+
+If person-detector is useful to you, you can support its development through
+[GitHub Sponsors](https://github.com/sponsors/ksfreitas).
