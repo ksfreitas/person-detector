@@ -1,13 +1,21 @@
 # person-detector configuration. Copy to /etc/person-detector/config.yaml and adjust.
 # The service rewrites a camera's "confidence" or "fps" here when it is changed in Home Assistant.
-dvr:
-  host: 192.168.0.2
-  username: admin
-  password: "CHANGE_ME"
-  # {username}, {password}, {host}, {channel} and {subtype} are replaced at runtime.
-  rtsp_url: "rtsp://{username}:{password}@{host}/cam/realmonitor?channel={channel}&subtype={subtype}"
-  rtsp_transport: tcp   # tcp or udp
-  subtype: 1            # 0 = main stream, 1 = sub stream (lighter)
+video_sources:        # RTSP sources; cameras without "source" use the first one
+  - id: dvr           # lowercase letters, digits and underscores; unique
+    host: 192.168.0.2
+    username: admin
+    password: "CHANGE_ME"
+    # {username}, {password}, {host}, {channel} and {subtype} are replaced at runtime.
+    rtsp_url: "rtsp://{username}:{password}@{host}/cam/realmonitor?channel={channel}&subtype={subtype}"
+    rtsp_transport: tcp   # tcp or udp
+    subtype: 1            # 0 = main stream, 1 = sub stream (lighter)
+  # A second source for a camera that is not a DVR channel. Its URL has no {channel}, so its
+  # cameras need no channel. Uncomment it together with the camera below.
+  # - id: doorbell
+  #   host: "127.0.0.1:8654"
+  #   username: allo
+  #   password: "CHANGE_ME"
+  #   rtsp_url: "rtsp://{username}:{password}@{host}/sd"
 
 mqtt:
   host: localhost
@@ -39,7 +47,7 @@ defaults:
 cameras:
   - id: garage_1        # lowercase letters, digits and underscores; used in topics
     name: Garage 1
-    channel: 7          # DVR channel, numbered from 1
+    channel: 7          # channel of the source, numbered from 1
     fps: 2
     confidence: 0.5     # per-camera sensitivity (0 to 1), overrides defaults
   - id: pool_gourmet
@@ -52,6 +60,11 @@ cameras:
     channel: 8
     fps: 1
     confidence: 0.5     # per-camera sensitivity (0 to 1), overrides defaults
+  # A camera of the commented second source, which has no channel. Uncomment it together with that source.
+  # - id: front_door
+  #   name: Front door
+  #   source: doorbell
+  #   fps: 1
 
 logging:
   file: /var/log/person-detector/person-detector.log

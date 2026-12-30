@@ -1,8 +1,8 @@
 # person-detector
 
-Watches one or more RTSP cameras of a Dahua-style DVR, detects people with a
-YOLO11n model (NCNN runtime, CPU only) and reports the result to Home Assistant
-through the Mosquitto MQTT broker, using MQTT discovery.
+Watches one or more RTSP camera streams, from a Dahua-style DVR or other RTSP
+sources, detects people with a YOLO11n model (NCNN runtime, CPU only) and reports
+the result to Home Assistant through the Mosquitto MQTT broker, using MQTT discovery.
 
 Target: Raspberry Pi 4, Ubuntu 24.04, Python 3.12.
 
@@ -65,6 +65,28 @@ If the DVR password contains URL-reserved characters (`@ : / ? # %`), write them
 percent-encoded in the `password` value. The systemd unit creates
 `/var/log/person-detector` itself.
 
+### Upgrading from 1.x
+
+Version 2.0.0 replaces the top-level `dvr` section with `video_sources`, a list of
+video sources whose first item is the default for every camera.
+
+1. Copy the new `person_detector.py` to `/opt/person-detector/`, as in Install.
+2. In `/etc/person-detector/config.yaml`, rename `dvr:` to `video_sources:`, turn the section into a list item and add `id: dvr` as its first key, for example:
+
+```yaml
+video_sources:
+  - id: dvr
+    host: 192.168.0.2
+    username: admin
+    password: "CHANGE_ME"
+    rtsp_transport: tcp
+```
+
+Keep the other keys, such as a custom `rtsp_url`. The cameras need no change: they use the first source.
+3. Check the file with `--check-config` (see Command line), then run `sudo systemctl restart person-detector`.
+
+Until step 2 is done, the service refuses to start and `--check-config` reports the `dvr` section.
+
 ### Upgrading from 1.0.x
 
 The configuration moved from `/opt/person-detector` to `/etc/person-detector`. From the new source directory:
@@ -88,15 +110,33 @@ Without these steps a change of confidence or FPS in Home Assistant is refused a
 
 | Key | Meaning |
 | --- | --- |
-| `dvr` | `host`, `username`, `password`, `rtsp_url` template, `rtsp_transport` (`tcp`/`udp`), `subtype` (0 main, 1 sub) |
+| `video_sources` | list of RTSP sources; the first one is the default. Each has `id` (lowercase letters, digits, underscores; unique), `rtsp_url` template (default: the Dahua-style path), `host`, `username`, `password` (each required only if the template uses it), `rtsp_transport` (`tcp`/`udp`, default `tcp`), `subtype` (0 main, 1 sub, default 1) |
 | `mqtt` | `host`, `port`, `username`, `password`, `client_id`, `base_topic`, `discovery_prefix`, `ha_status_topic` |
 | `detector` | `model_param`, `model_bin`, `input_size` (must match the model), `threads`, `device` (`cpu`, `auto`, `vulkan`, `vulkan:N`), `confidence`, `nms_iou` |
-| `defaults` | per-camera defaults: `fps`, `confidence`, `detect_frames`, `clear_after`, `stale_after` |
-| `cameras` | list of `id` (lowercase, digits, underscores), `name`, `channel` (from 1), optional `enabled: false` and any default |
+| `defaults` | per-camera defaults: `source`, `fps`, `confidence`, `detect_frames`, `clear_after`, `stale_after` |
+| `cameras` | list of `id` (lowercase, digits, underscores), `name`, `source` (an `id` from `video_sources`, default the first), `channel` (from 1, per camera only; required if the source's `rtsp_url` has `{channel}`), optional `enabled: false` and any default |
 | `logging` | `file`, `level`, `stats_interval` (seconds, 0 disables the statistics line) |
 
 Each camera may override any value from `defaults`. The shipped example monitors
 channel 7 at 2 fps and channels 6 and 8 at 1 fps.
+
+The `rtsp_url` template of a source takes `{username}`, `{password}`, `{host}`, `{channel}` and `{subtype}`. Any other placeholder, or a broken template, is refused at startup. A camera reads the first source unless it sets `source`. A source whose template has no `{channel}`, such as a camera or RTSP server with its own paths, serves cameras that have no `channel`:
+
+```yaml
+video_sources:
+  - id: dvr
+    # ...
+  - id: doorbell
+    host: "127.0.0.1:8654"
+    username: allo
+    password: "CHANGE_ME"
+    rtsp_url: "rtsp://{username}:{password}@{host}/sd"
+cameras:
+  - id: front_door
+    source: doorbell
+```
+
+A `channel` set on a camera whose source has no `{channel}` is not used in the URL; it is only reported in the attributes and the logs. Each source has its own `rtsp_transport`, used by the cameras that read it. Percent-encode reserved characters in a password. The configuration file holds every source password, so protect the file.
 
 `confidence` is the detection sensitivity, a minimum person score from 0 to 1: lower values detect more (and raise more false alarms), higher values are stricter. Set it under `defaults` or per camera.
 
@@ -145,7 +185,7 @@ NCNN and would need another backend.
 | `<base>/<id>/availability` | `online` / `offline` (camera stream) | yes |
 | `<base>/<id>/person` | `ON` / `OFF` | yes |
 | `<base>/<id>/count` | number of people in the frame | yes |
-| `<base>/<id>/attributes` | JSON: camera, name, channel, fps, last_detected, last_cleared, last_score | yes |
+| `<base>/<id>/attributes` | JSON: camera, name, source, channel (`null` when the source's `rtsp_url` has no `{channel}`), fps, last_detected, last_cleared, last_score | yes |
 | `<base>/<id>/confidence` | confidence in force, for example `0.5` | yes |
 | `<base>/<id>/confidence/set` | command: number from 0.01 to 0.99 (retained messages are ignored) | no |
 | `<base>/<id>/fps` | frame rate in force, limited to 0.5 to 10 (the real rate is in the attributes), for example `2` | yes |
@@ -162,7 +202,7 @@ sudo /opt/person-detector/venv/bin/python /opt/person-detector/person_detector.p
 sudo /opt/person-detector/venv/bin/python /opt/person-detector/person_detector.py --test-image frame.jpg
 ```
 
-- `--check-config` validates the file and prints one summary line per camera.
+- `--check-config` validates the file and prints one line per video source and one per camera.
 - `--test-image PATH` decodes one image like a camera frame, prints the number
   of people and each score and box (in the 320x320 input space), and exits. It uses `detector.confidence`, not the per-camera values.
 - `--config PATH` selects another configuration file.

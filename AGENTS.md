@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`person-detector` watches RTSP cameras of a Dahua-style DVR, detects people with YOLO11n (NCNN runtime) and reports to Home Assistant over MQTT discovery. Target: Raspberry Pi 4, Ubuntu 24.04.
+`person-detector` watches RTSP camera streams from one or more video sources (a Dahua-style DVR or other RTSP sources), detects people with YOLO11n (NCNN runtime) and reports to Home Assistant over MQTT discovery. Target: Raspberry Pi 4, Ubuntu 24.04.
 
 User-facing documentation (install, configuration, MQTT topics) is in [README.md](README.md). Design and project conventions are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -29,7 +29,7 @@ python person_detector.py --config config.yaml --test-image frame.jpg
 
 ## Gotchas
 
-- Never log the RTSP URL or the DVR password; pass ffmpeg output through `redact()`.
+- Never log an RTSP URL or a video source password; pass ffmpeg output through `redact()`.
 - For the CPU, `use_vulkan_compute` must be set to `False` explicitly (NCNN's default segfaults on the Raspberry Pi). Vulkan options must be set before `load_param()`.
 - On a Raspberry Pi 4 the V3D GPU is much slower than the CPU: keep `device: cpu` as the default.
 - `detector.input_size` must match the `imgsz` used to export the model. Model files are not versioned.

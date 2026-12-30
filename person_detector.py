@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Person detector for DVR cameras, reporting to Home Assistant over MQTT.
+"""Person detector for RTSP cameras, reporting to Home Assistant over MQTT.
 
 Every enabled camera is decoded by an ffmpeg subprocess (RTSP, letterboxed to
 the model input size). A single detection worker analyses the latest frame of
@@ -23,11 +23,13 @@ import os
 import re
 import signal
 import stat
+import string
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -39,19 +41,24 @@ import numpy as np
 import paho.mqtt.client as mqtt
 import yaml
 
-VERSION = "1.2.0"
+VERSION = "2.0.0"
 DEFAULT_CONFIG = "/etc/person-detector/config.yaml"
 DEFAULT_RTSP_URL = "rtsp://{username}:{password}@{host}/cam/realmonitor?channel={channel}&subtype={subtype}"
+URL_PLACEHOLDERS = ("username", "password", "host", "channel", "subtype")  # replaced in rtsp_url templates
 UNIT_INTERVAL = "between 0 and 1 (exclusive)"
 MQTT_PREFIX = "mqtt."         # section prefixes used in configuration error messages
 DETECTOR_PREFIX = "detector."
 LOGGING_PREFIX = "logging."
-CAMERA_ID_RE = re.compile(r"[a-z0-9_]+")
+ID_RE = re.compile(r"[a-z0-9_]+")  # camera and video source ids
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 PERSON_ROW = 4              # row of COCO class 0 ("person") in the (84, N) output
 OUTPUT_ROWS = 84            # 4 box values followed by 80 class scores
 LETTERBOX_COLOR = "0x727272"
 FFMPEG_TIMEOUT_US = "10000000"
+# One decoding thread returns each frame as soon as it arrives: several threads hold back one frame per thread,
+# which on a camera sending one frame every few seconds delays the first picture past stale_after.
+# Skipping the H.264 loop filter saves about 20% of decoding CPU with no visible effect at detection size.
+DECODE_OPTIONS = ("-threads", "1", "-skip_loop_filter", "all")  # decoder options, placed before "-i"
 BACKOFF_MIN = 2.0           # first reconnection delay, seconds
 BACKOFF_MAX = 60.0
 OUTAGE_REMINDER_S = 600.0   # spacing of "still unavailable" warnings during an outage
@@ -63,13 +70,19 @@ _REQUIRED: Any = object()   # sentinel: the setting has no default
 
 
 @dataclass(frozen=True)
-class DvrConfig:
+class VideoSource:
+    """An RTSP server that cameras read from: a DVR, or a camera or server with its own URL template."""
+    id: str
     host: str
     username: str
     password: str
-    rtsp_url: str
-    rtsp_transport: str
+    rtsp_url: str          # template; {username}, {password}, {host}, {channel} and {subtype} are replaced
+    rtsp_transport: str    # "tcp" or "udp"
     subtype: int
+
+    def uses(self, placeholder: str) -> bool:
+        """True when the URL template has the placeholder, for example "channel"."""
+        return placeholder in template_fields(self.rtsp_url)
 
 
 @dataclass(frozen=True)
@@ -110,7 +123,8 @@ class LoggingConfig:
 class CameraConfig:
     id: str
     name: str
-    channel: int
+    source: str              # id of the video source the camera reads
+    channel: int | None      # value of {channel} in that source's URL; None when the URL has no {channel}
     enabled: bool
     fps: float
     confidence: float
@@ -138,7 +152,7 @@ NUMBER_SETTINGS = (
 
 @dataclass(frozen=True)
 class AppConfig:
-    dvr: DvrConfig
+    video_sources: list[VideoSource]
     mqtt: MqttConfig
     detector: DetectorConfig
     logging: LoggingConfig
@@ -185,22 +199,32 @@ def _section(raw: dict[str, Any], key: str) -> dict[str, Any]:
     return value
 
 
-def _camera(entry: Any, index: int, defaults: dict[str, Any], confidence: float) -> CameraConfig:
+def _camera(entry: Any, index: int, defaults: dict[str, Any], confidence: float,
+            video_sources: list[VideoSource]) -> CameraConfig:
     """Merge the defaults into one camera entry (camera keys win) and validate it."""
     if not isinstance(entry, dict):
         raise ValueError(f"cameras[{index}] must be a mapping")
     prefix = f"cameras[{index}]."
     camera_id = _text(entry, prefix, "id")
-    if not CAMERA_ID_RE.fullmatch(camera_id):
+    if not ID_RE.fullmatch(camera_id):
         raise ValueError(f"'{prefix}id' may only contain lowercase letters, digits and underscores")
     merged = {**defaults, **entry}
     enabled = merged.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ValueError(f"'{prefix}enabled' must be true or false")
+    sources = {source.id: source for source in video_sources}
+    source_id = _text(merged, prefix, "source", video_sources[0].id)  # the first source unless one is set
+    if source_id not in sources:
+        raise ValueError(f"'{prefix}source' does not match the id of any entry in 'video_sources'")
+    # The channel is read from the camera's own entry only: a channel in defaults is not used.
+    channel = None
+    if entry.get("channel") is not None or sources[source_id].uses("channel"):
+        channel = _integer(entry, prefix, "channel", minimum=1)
     return CameraConfig(
         id=camera_id,
         name=_text(entry, prefix, "name", camera_id),
-        channel=_integer(entry, prefix, "channel", minimum=1),
+        source=source_id,
+        channel=channel,
         enabled=enabled,
         fps=_number(merged, prefix, "fps", 1, lambda v: 0 < v <= 10, "greater than 0 and at most 10"),
         confidence=_number(merged, prefix, "confidence", confidence, lambda v: 0 < v < 1, UNIT_INTERVAL),
@@ -210,28 +234,68 @@ def _camera(entry: Any, index: int, defaults: dict[str, Any], confidence: float)
     )
 
 
+def template_fields(template: str) -> set[str]:
+    """Names of the {placeholders} of a URL template; ValueError if the template is broken."""
+    return {field for _, field, _, _ in string.Formatter().parse(template) if field is not None}
+
+
+def _video_source(entry: Any, index: int) -> VideoSource:
+    """Validate one entry of video_sources. Error messages never echo URLs or passwords."""
+    if not isinstance(entry, dict):
+        raise ValueError(f"video_sources[{index}] must be a mapping")
+    prefix = f"video_sources[{index}]."
+    source_id = _text(entry, prefix, "id")
+    if not ID_RE.fullmatch(source_id):
+        raise ValueError(f"'{prefix}id' may only contain lowercase letters, digits and underscores")
+    template = _text(entry, prefix, "rtsp_url", DEFAULT_RTSP_URL)
+    try:
+        fields = template_fields(template)
+    except ValueError:
+        raise ValueError(f"'{prefix}rtsp_url' is not a valid template") from None
+    if not fields <= set(URL_PLACEHOLDERS):
+        allowed = ", ".join(f"{{{name}}}" for name in URL_PLACEHOLDERS)
+        raise ValueError(f"'{prefix}rtsp_url' has an unknown placeholder (allowed: {allowed})")
+    try:
+        template.format(username="", password="", host="", channel=1, subtype=0)  # rejects a bad format spec
+    except (KeyError, IndexError, ValueError):
+        raise ValueError(f"'{prefix}rtsp_url' is not a valid template") from None
+    transport = _text(entry, prefix, "rtsp_transport", "tcp")
+    if transport not in ("tcp", "udp"):
+        raise ValueError(f"'{prefix}rtsp_transport' must be 'tcp' or 'udp'")
+    return VideoSource(
+        id=source_id,
+        # Each of these is required only when the template uses it.
+        host=_text(entry, prefix, "host", _REQUIRED if "host" in fields else ""),
+        username=_text(entry, prefix, "username", _REQUIRED if "username" in fields else ""),
+        password=_text(entry, prefix, "password", _REQUIRED if "password" in fields else ""),
+        rtsp_url=template,
+        rtsp_transport=transport,
+        subtype=_integer(entry, prefix, "subtype", 1),
+    )
+
+
+def _video_sources(raw: dict[str, Any]) -> list[VideoSource]:
+    entries = raw.get("video_sources")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("'video_sources' must be a non-empty list of mappings")
+    sources = [_video_source(entry, i) for i, entry in enumerate(entries)]
+    ids = [source.id for source in sources]
+    duplicates = sorted({sid for sid in ids if ids.count(sid) > 1})
+    if duplicates:
+        raise ValueError(f"duplicate video source id(s): {', '.join(duplicates)}")
+    return sources
+
+
 def load_config(path: str) -> AppConfig:
     """Load and validate the YAML file. Errors never echo passwords or URLs."""
     with open(path, encoding="utf-8") as handle:
         raw = yaml.safe_load(handle)
     if not isinstance(raw, dict):
         raise ValueError("the configuration must be a YAML mapping")
-    dvr_raw, mqtt_raw, det_raw, log_raw = (_section(raw, key) for key in ("dvr", "mqtt", "detector", "logging"))
-
-    dvr = DvrConfig(
-        host=_text(dvr_raw, "dvr.", "host"),
-        username=_text(dvr_raw, "dvr.", "username"),
-        password=_text(dvr_raw, "dvr.", "password"),
-        rtsp_url=_text(dvr_raw, "dvr.", "rtsp_url", DEFAULT_RTSP_URL),
-        rtsp_transport=_text(dvr_raw, "dvr.", "rtsp_transport", "tcp"),
-        subtype=_integer(dvr_raw, "dvr.", "subtype", 1),
-    )
-    if dvr.rtsp_transport not in ("tcp", "udp"):
-        raise ValueError("'dvr.rtsp_transport' must be 'tcp' or 'udp'")
-    try:
-        dvr.rtsp_url.format(username="", password="", host="", channel=1, subtype=0)
-    except (KeyError, IndexError, ValueError):
-        raise ValueError("'dvr.rtsp_url' is not a valid template") from None
+    if "dvr" in raw:
+        raise ValueError("the 'dvr' section was replaced by 'video_sources' (see README)")
+    video_sources = _video_sources(raw)
+    mqtt_raw, det_raw, log_raw = (_section(raw, key) for key in ("mqtt", "detector", "logging"))
 
     mqtt_cfg = MqttConfig(
         host=_text(mqtt_raw, MQTT_PREFIX, "host", "localhost"),
@@ -267,14 +331,15 @@ def load_config(path: str) -> AppConfig:
     raw_cameras = raw.get("cameras")
     if not isinstance(raw_cameras, list) or not raw_cameras:
         raise ValueError("at least one camera must be listed under 'cameras'")
-    cameras = [_camera(entry, i, defaults, detector_cfg.confidence) for i, entry in enumerate(raw_cameras)]
+    cameras = [_camera(entry, i, defaults, detector_cfg.confidence, video_sources)
+               for i, entry in enumerate(raw_cameras)]
     ids = [camera.id for camera in cameras]
     duplicates = sorted({cid for cid in ids if ids.count(cid) > 1})
     if duplicates:
         raise ValueError(f"duplicate camera id(s): {', '.join(duplicates)}")
     if not any(camera.enabled for camera in cameras):
         raise ValueError("no camera is enabled")
-    return AppConfig(dvr, mqtt_cfg, detector_cfg, logging_cfg, cameras)
+    return AppConfig(video_sources, mqtt_cfg, detector_cfg, logging_cfg, cameras)
 
 
 # ------------------------------------------------------- configuration updates
@@ -405,10 +470,28 @@ def save_setting(path: str, camera_id: str, key: str, value: float) -> None:
 
 # ----------------------------------------------------------------------- helpers
 
-def build_rtsp_url(dvr: DvrConfig, camera: CameraConfig) -> str:
-    """Return the RTSP URL of a camera. It contains the password: never log it."""
-    return dvr.rtsp_url.format(username=dvr.username, password=dvr.password,
-                               host=dvr.host, channel=camera.channel, subtype=dvr.subtype)
+def build_rtsp_url(source: VideoSource, camera: CameraConfig) -> str:
+    """Return the RTSP URL of a camera: its source's template, filled in. It contains the password: never log it."""
+    return source.rtsp_url.format(username=source.username, password=source.password,
+                                  host=source.host, channel=camera.channel, subtype=source.subtype)
+
+
+def camera_source(camera: CameraConfig) -> str:
+    """How log lines name the source of a camera, for example "source dvr, channel 7". Its URL is never shown."""
+    if camera.channel is None:
+        return f"source {camera.source}"
+    return f"source {camera.source}, channel {camera.channel}"
+
+
+def camera_secrets(source: VideoSource, url: str) -> tuple[str, ...]:
+    """Strings to redact from the logs: the URL, the source password, and the password inside the URL
+    as written and percent-decoded. Empty strings are left out."""
+    try:
+        url_password = urllib.parse.urlsplit(url).password or ""
+    except ValueError:  # brackets in a password can make the URL unsplittable: the source password still applies
+        url_password = source.password
+    secrets = (url, source.password, url_password, urllib.parse.unquote(url_password))
+    return tuple(secret for secret in secrets if secret)
 
 
 def scale_filter(size: int, fps: float | None) -> str:
@@ -543,7 +626,7 @@ class CameraReader(threading.Thread):
         self.last_frame_time = time.monotonic()  # creation time counts until the first frame
         self.process_started = self.last_frame_time  # start of the current ffmpeg process
         self.restart_grace_until = 0.0  # a planned restart does not count as silence until then
-        self._label = f"camera {camera.id} (channel {camera.channel})"
+        self._label = f"camera {camera.id} ({camera_source(camera)})"
         self._secrets = tuple(sorted(secrets, key=len, reverse=True))
         self._url = url
         self._transport = transport
@@ -618,7 +701,7 @@ class CameraReader(threading.Thread):
         """The ffmpeg command at a frame rate. It contains the RTSP URL: never log it."""
         return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-rtsp_transport", self._transport, "-timeout", FFMPEG_TIMEOUT_US,
-                "-i", self._url, "-an", "-vf", scale_filter(self._size, fps),
+                *DECODE_OPTIONS, "-i", self._url, "-an", "-vf", scale_filter(self._size, fps),
                 "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
 
     def _start_process(self) -> subprocess.Popen | None:
@@ -806,7 +889,7 @@ class MqttPublisher:
             payload = json.dumps(payload)
         return self._client.publish(topic, payload, qos=1, retain=retain)
 
-    def _handle_connect(self, client: Any, userdata: Any, flags: Any, reason_code: Any, properties: Any) -> None:
+    def _handle_connect(self, _client: Any, _userdata: Any, _flags: Any, reason_code: Any, _properties: Any) -> None:
         if reason_code.is_failure:
             logger.warning("MQTT connection refused: %s", reason_code)
             return
@@ -820,12 +903,12 @@ class MqttPublisher:
         self.publish(self.topic("status"), "online", retain=True)
         self._run_on_ready()
 
-    def _handle_disconnect(self, client: Any, userdata: Any, flags: Any, reason_code: Any, properties: Any) -> None:
+    def _handle_disconnect(self, _client: Any, _userdata: Any, _flags: Any, reason_code: Any, _properties: Any) -> None:
         if self._connected and not self._stopping:
             logger.warning("MQTT disconnected (%s), reconnecting", reason_code)
         self._connected = False
 
-    def _handle_message(self, client: Any, userdata: Any, message: mqtt.MQTTMessage) -> None:
+    def _handle_message(self, _client: Any, _userdata: Any, message: mqtt.MQTTMessage) -> None:
         payload = message.payload.decode("utf-8", "replace").strip()
         if message.topic == self.cfg.ha_status_topic:
             # Home Assistant announces its start on the birth topic: publish everything again.
@@ -996,6 +1079,7 @@ class CameraState:
         attributes = {
             "camera": self.camera.id,
             "name": self.camera.name,
+            "source": self.camera.source,
             "channel": self.camera.channel,
             "fps": self.values["fps"],
             "last_detected": self.last_detected_at,
@@ -1035,10 +1119,12 @@ class Monitor:
                                        config.detector.device)
         self.states = {camera.id: CameraState(camera, self.mqtt) for camera in self.cameras}
         self.readers: dict[str, CameraReader] = {}
+        sources = {source.id: source for source in config.video_sources}
         for camera in self.cameras:
-            url = build_rtsp_url(config.dvr, camera)
-            self.readers[camera.id] = CameraReader(camera, url, (url, config.dvr.password),
-                                                   config.dvr.rtsp_transport,
+            source = sources[camera.source]
+            url = build_rtsp_url(source, camera)
+            self.readers[camera.id] = CameraReader(camera, url, camera_secrets(source, url),
+                                                   source.rtsp_transport,
                                                    config.detector.input_size, self.frames.put)
 
     def run(self) -> int:
@@ -1101,7 +1187,7 @@ class Monitor:
                 try:
                     self._analyse(camera, frame)
                 except Exception:
-                    logger.exception("camera %s (channel %d): detection failed", camera.id, camera.channel)
+                    logger.exception("camera %s (%s): detection failed", camera.id, camera_source(camera))
 
     def _analyse(self, camera: CameraConfig, frame: np.ndarray) -> None:
         confidence = self.states[camera.id].values["confidence"]
@@ -1192,7 +1278,7 @@ def run_test_image(config: AppConfig, image_path: str) -> int:
 
 def install_signal_handlers(stop_event: threading.Event) -> None:
     """Turn SIGTERM and SIGINT into a clean shutdown request."""
-    def request_stop(signum: int, frame: Any) -> None:
+    def request_stop(_signum: int, _frame: Any) -> None:
         stop_event.set()
 
     signal.signal(signal.SIGTERM, request_stop)
@@ -1201,7 +1287,7 @@ def install_signal_handlers(stop_event: threading.Event) -> None:
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Detect people in DVR camera streams and report them to Home Assistant over MQTT.")
+        description="Detect people in RTSP camera streams and report them to Home Assistant over MQTT.")
     parser.add_argument("--config", default=DEFAULT_CONFIG,
                         help="YAML configuration file (default: %(default)s)")
     parser.add_argument("--test-image", metavar="PATH", help="run the detector on one image and exit")
@@ -1225,10 +1311,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_config:
         print("config OK")
         print(f"  detector: device={config.detector.device} threads={config.detector.threads}")
+        for source in config.video_sources:
+            print(f"  video source {source.id}: transport={source.rtsp_transport}")
         for camera in config.cameras:
             state = "enabled" if camera.enabled else "disabled"
-            print(f"  {camera.id}: name={camera.name!r} channel={camera.channel} fps={camera.fps:g} "
-                  f"confidence={camera.confidence:g} ({state})")
+            channel = "-" if camera.channel is None else camera.channel
+            print(f"  {camera.id}: name={camera.name!r} source={camera.source} channel={channel} "
+                  f"fps={camera.fps:g} confidence={camera.confidence:g} ({state})")
         return 0
 
     if args.test_image:

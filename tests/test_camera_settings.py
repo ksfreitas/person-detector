@@ -1,5 +1,6 @@
 """Unit tests for the MQTT-adjustable settings (confidence and fps) in person_detector.py."""
 
+import io
 import logging
 import os
 import re
@@ -12,6 +13,8 @@ import threading
 import types
 import unittest
 import unittest.mock
+from collections.abc import Callable
+from typing import Any
 
 import yaml
 
@@ -37,13 +40,14 @@ COMMENT = "# per-camera sensitivity (0 to 1), overrides defaults"
 CONFIDENCE = next(setting for setting in app.NUMBER_SETTINGS if setting.key == "confidence")
 FPS = next(setting for setting in app.NUMBER_SETTINGS if setting.key == "fps")
 
-DVR = (
-    "dvr:\n"
-    "  host: 192.0.2.10\n"
-    "  username: admin\n"
-    '  password: "pw-S3cret-xyz"\n'
+SOURCES = (
+    "video_sources:\n"
+    "  - id: dvr\n"
+    "    host: 192.0.2.10\n"
+    "    username: admin\n"
+    '    password: "pw-S3cret-xyz"\n'
 )
-CONFIG_TEXT = DVR + (
+CONFIG_TEXT = SOURCES + (
     "cameras:\n"
     "  - id: garage_1\n"
     "    name: Garage 1\n"
@@ -53,7 +57,7 @@ CONFIG_TEXT = DVR + (
     "    name: Pool\n"
     "    channel: 6\n"
 )
-DEFAULTS_TEXT = DVR + (
+DEFAULTS_TEXT = SOURCES + (
     "defaults:\n"
     "  confidence: 0.3\n"
     "cameras:\n"
@@ -116,7 +120,7 @@ def message(topic, payload, retain=False):
     return types.SimpleNamespace(topic=topic, payload=payload, retain=retain)
 
 
-def published(mock):
+def published(mock: Any):
     """(topic, payload, retain) of every call made to a publish mock."""
     calls = []
     for args, kwargs in mock.call_args_list:
@@ -125,7 +129,7 @@ def published(mock):
     return calls
 
 
-def last_payload(mock, topic):
+def last_payload(mock: Any, topic):
     """Payload of the last publish to topic (a dict for JSON topics)."""
     return [payload for sent_topic, payload, _ in published(mock) if sent_topic == topic][-1]
 
@@ -150,7 +154,7 @@ def frame_writer(fps):
 
 class ConstantsTests(unittest.TestCase):
     def test_values(self):
-        self.assertEqual(app.VERSION, "1.2.0")
+        self.assertEqual(app.VERSION, "2.0.0")
         self.assertEqual((CONFIDENCE.minimum, CONFIDENCE.maximum), (0.01, 0.99))
         self.assertEqual((FPS.minimum, FPS.maximum, FPS.step), (0.5, 10, 0.5))
 
@@ -213,44 +217,44 @@ class ReplaceSettingTests(unittest.TestCase):
                 self.assertEqual(new_lines[index], FPS_VALUE_RE.sub("fps: 2.5", old_lines[index], count=1))
 
     def test_fps_missing_key(self):
-        text = DVR + "cameras:\n  - id: garage_1\n    name: Garage 1\n    channel: 7\n"
+        text = SOURCES + "cameras:\n  - id: garage_1\n    name: Garage 1\n    channel: 7\n"
         new = app.replace_setting(text, "garage_1", "fps", 2.0)  # 2.0 is written as 2
-        self.assertEqual(new, DVR + "cameras:\n  - id: garage_1\n    fps: 2\n    name: Garage 1\n    channel: 7\n")
+        self.assertEqual(new, SOURCES + "cameras:\n  - id: garage_1\n    fps: 2\n    name: Garage 1\n    channel: 7\n")
         self.assertEqual(new.replace("    fps: 2\n", "", 1), text)
 
     def test_fps_flow_style_missing_key(self):
-        text = DVR + "cameras:\n  - {id: garage_1, channel: 7}\n"
+        text = SOURCES + "cameras:\n  - {id: garage_1, channel: 7}\n"
         new = app.replace_setting(text, "garage_1", "fps", 2.0)
-        self.assertEqual(new, DVR + "cameras:\n  - {id: garage_1, fps: 2, channel: 7}\n")
+        self.assertEqual(new, SOURCES + "cameras:\n  - {id: garage_1, fps: 2, channel: 7}\n")
 
     def test_fps_id_from_merge_key_missing_key(self):
         # The id comes from the anchor: the camera has no id pair, so fps goes before its first key.
-        text = DVR + "templates:\n  camera: &cam\n    id: garage_1\n    channel: 7\ncameras:\n  - <<: *cam\n"
+        text = SOURCES + "templates:\n  camera: &cam\n    id: garage_1\n    channel: 7\ncameras:\n  - <<: *cam\n"
         new = app.replace_setting(text, "garage_1", "fps", 2.0)
-        self.assertEqual(new, DVR + "templates:\n  camera: &cam\n    id: garage_1\n    channel: 7\n"
-                                    "cameras:\n  - fps: 2\n    <<: *cam\n")
+        self.assertEqual(new, SOURCES + "templates:\n  camera: &cam\n    id: garage_1\n    channel: 7\n"
+                                        "cameras:\n  - fps: 2\n    <<: *cam\n")
 
     def test_missing_key(self):
-        text = DVR + "cameras:\n  - id: garage_1\n    name: Garage 1\n    channel: 7\n"
+        text = SOURCES + "cameras:\n  - id: garage_1\n    name: Garage 1\n    channel: 7\n"
         new = app.replace_setting(text, "garage_1", "confidence", 0.4)
-        self.assertEqual(new, DVR + "cameras:\n  - id: garage_1\n    confidence: 0.4\n"
-                                    "    name: Garage 1\n    channel: 7\n")
+        self.assertEqual(new, SOURCES + "cameras:\n  - id: garage_1\n    confidence: 0.4\n"
+                                        "    name: Garage 1\n    channel: 7\n")
         self.assertEqual(new.replace("    confidence: 0.4\n", "", 1), text)
 
     def test_flow_style(self):
-        text = DVR + "cameras:\n  - {id: garage_1, channel: 7}\n"
+        text = SOURCES + "cameras:\n  - {id: garage_1, channel: 7}\n"
         new = app.replace_setting(text, "garage_1", "confidence", 0.4)
-        self.assertEqual(new, DVR + "cameras:\n  - {id: garage_1, confidence: 0.4, channel: 7}\n")
+        self.assertEqual(new, SOURCES + "cameras:\n  - {id: garage_1, confidence: 0.4, channel: 7}\n")
 
     def test_flow_existing(self):
-        text = DVR + "cameras:\n  - {id: garage_1, channel: 7, confidence: 0.5}\n"
+        text = SOURCES + "cameras:\n  - {id: garage_1, channel: 7, confidence: 0.5}\n"
         new = app.replace_setting(text, "garage_1", "confidence", 0.4)
-        self.assertEqual(new, DVR + "cameras:\n  - {id: garage_1, channel: 7, confidence: 0.4}\n")
+        self.assertEqual(new, SOURCES + "cameras:\n  - {id: garage_1, channel: 7, confidence: 0.4}\n")
 
     def test_empty_value(self):
-        text = DVR + "cameras:\n  - id: garage_1\n    channel: 7\n    confidence:\n"
+        text = SOURCES + "cameras:\n  - id: garage_1\n    channel: 7\n    confidence:\n"
         new = app.replace_setting(text, "garage_1", "confidence", 0.4)
-        self.assertEqual(new, DVR + "cameras:\n  - id: garage_1\n    channel: 7\n    confidence: 0.4\n")
+        self.assertEqual(new, SOURCES + "cameras:\n  - id: garage_1\n    channel: 7\n    confidence: 0.4\n")
 
     def test_crlf(self):
         text = CONFIG_TEXT.replace("\n", "\r\n")
@@ -261,8 +265,8 @@ class ReplaceSettingTests(unittest.TestCase):
                          .replace("\n", "\r\n"))
 
     def test_merge_key(self):
-        text = DVR + ("defaults: &defaults\n  fps: 1\n  confidence: 0.5\n"
-                      "cameras:\n  - <<: *defaults\n    id: garage_1\n    channel: 7\n")
+        text = SOURCES + ("defaults: &defaults\n  fps: 1\n  confidence: 0.5\n"
+                          "cameras:\n  - <<: *defaults\n    id: garage_1\n    channel: 7\n")
         new = app.replace_setting(text, "garage_1", "confidence", 0.3)
         self.assertEqual(new, text.replace("    id: garage_1\n", "    id: garage_1\n    confidence: 0.3\n"))
         data = yaml.safe_load(new)
@@ -270,8 +274,8 @@ class ReplaceSettingTests(unittest.TestCase):
         self.assertEqual(data["defaults"], {"fps": 1, "confidence": 0.5})
 
     def test_anchored_alias(self):
-        text = DVR + ("cameras:\n  - id: garage_1\n    channel: 7\n    confidence: &conf 0.5\n"
-                      "  - id: pool\n    channel: 6\n    confidence: *conf\n")
+        text = SOURCES + ("cameras:\n  - id: garage_1\n    channel: 7\n    confidence: &conf 0.5\n"
+                          "  - id: pool\n    channel: 6\n    confidence: *conf\n")
         with self.assertRaises(ValueError):
             app.replace_setting(text, "garage_1", "confidence", 0.3)
 
@@ -281,20 +285,20 @@ class ReplaceSettingTests(unittest.TestCase):
 
     def test_invalid_yaml(self):
         # The unterminated quote sits on the password line: the message must not echo it.
-        text = 'dvr:\n  password: "pw-S3cret-xyz\ncameras: [\n'
+        text = 'video_sources:\n  - password: "pw-S3cret-xyz\ncameras: [\n'
         with self.assertRaises(ValueError) as ctx:
             app.replace_setting(text, "garage_1", "confidence", 0.3)
         self.assertNotIn("pw-S3cret-xyz", str(ctx.exception))
 
     def test_no_trailing_newline(self):
-        text = DVR + "cameras:\n  - id: garage_1"
+        text = SOURCES + "cameras:\n  - id: garage_1"
         new = app.replace_setting(text, "garage_1", "confidence", 0.4)
-        self.assertEqual(new, DVR + "cameras:\n  - id: garage_1\n    confidence: 0.4")
+        self.assertEqual(new, SOURCES + "cameras:\n  - id: garage_1\n    confidence: 0.4")
 
     def test_indented_keys(self):
-        text = DVR + "cameras:\n  -   id: garage_1\n      channel: 7\n"
+        text = SOURCES + "cameras:\n  -   id: garage_1\n      channel: 7\n"
         new = app.replace_setting(text, "garage_1", "confidence", 0.4)
-        self.assertEqual(new, DVR + "cameras:\n  -   id: garage_1\n      confidence: 0.4\n      channel: 7\n")
+        self.assertEqual(new, SOURCES + "cameras:\n  -   id: garage_1\n      confidence: 0.4\n      channel: 7\n")
 
 
 class SaveSettingTests(unittest.TestCase):
@@ -347,9 +351,9 @@ class SaveSettingTests(unittest.TestCase):
                          CONFIG_TEXT.replace("confidence: 0.5", "confidence: 0.3").replace("\n", "\r\n"))
 
     def test_merge_key_camera(self):
-        text = DVR + ("templates:\n  camera: &cam\n    id: garage_1\n    name: Garage 1\n    channel: 7\n"
-                      "    confidence: 0.5\n"
-                      "cameras:\n  - <<: *cam\n  - id: pool\n    name: Pool\n    channel: 6\n")
+        text = SOURCES + ("templates:\n  camera: &cam\n    id: garage_1\n    name: Garage 1\n    channel: 7\n"
+                          "    confidence: 0.5\n"
+                          "cameras:\n  - <<: *cam\n  - id: pool\n    name: Pool\n    channel: 6\n")
         write_text(self.path, text)
         app.save_setting(self.path, "garage_1", "confidence", 0.3)
         data = yaml.safe_load(read_text(self.path))
@@ -360,7 +364,7 @@ class SaveSettingTests(unittest.TestCase):
         self.assertEqual(data["cameras"][1], original["cameras"][1])
 
     def test_numeric_looking_id(self):
-        text = DVR + "cameras:\n  - id: 007\n    name: Seven\n    channel: 7\n    confidence: 0.5\n"
+        text = SOURCES + "cameras:\n  - id: 007\n    name: Seven\n    channel: 7\n    confidence: 0.5\n"
         write_text(self.path, text)
         app.save_setting(self.path, "7", "confidence", 0.3)
         self.assertEqual(read_text(self.path), text.replace("confidence: 0.5", "confidence: 0.3"))
@@ -597,7 +601,7 @@ class MonitorTests(unittest.TestCase):
         self.assertIn(FPS_NUMBER_TOPIC, [topic for topic, _, _ in calls])
 
     def test_removed_camera_not_saved(self):
-        write_text(self.path, DVR + "cameras:\n  - id: pool\n    name: Pool\n    channel: 6\n")
+        write_text(self.path, SOURCES + "cameras:\n  - id: pool\n    name: Pool\n    channel: 6\n")
         before = read_text(self.path)
         with self.assertLogs("person_detector", level="WARNING"):
             self.monitor._handle_command(COMMAND_TOPIC, "0.6")
@@ -745,6 +749,7 @@ class AvailabilityGraceTests(unittest.TestCase):
         """One pass of the supervisor loop with the module clock at now."""
         self.clock.monotonic.return_value = now
         with unittest.mock.patch.object(self.monitor.stop_event, "wait", side_effect=[False, True]):
+            # noinspection PyProtectedMember
             self.monitor._supervise()
 
     def availability_sent(self):
@@ -830,8 +835,8 @@ class CameraReaderTests(unittest.TestCase):
     def setUp(self):
         _, config = make_config(self)
         self.camera = config.cameras[0]  # garage_1: the file has no fps key, so its rate is 1
-        self.url = app.build_rtsp_url(config.dvr, self.camera)
-        self.secrets = (self.url, config.dvr.password)
+        self.url = app.build_rtsp_url(config.video_sources[0], self.camera)
+        self.secrets = app.camera_secrets(config.video_sources[0], self.url)
         self.frames = FrameLog()
         self.rates = []            # fps given to _command: one entry per ffmpeg process requested
         self.children = []         # every child process a reader started
@@ -843,7 +848,7 @@ class CameraReaderTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
-    def patch_ffmpeg(self, make_argv):
+    def patch_ffmpeg(self, make_argv: Callable[[float], list[str]]):
         """Replace ffmpeg by a child process built from make_argv(fps), recording the rates and the children."""
         real_popen = subprocess.Popen
 
@@ -889,6 +894,12 @@ class CameraReaderTests(unittest.TestCase):
                 video_filter = command[command.index("-vf") + 1]
                 self.assertEqual(video_filter.split(",", 1)[0], f"fps={fps:g}")
                 self.assertEqual(video_filter, app.scale_filter(FRAME_SIZE, fps))
+
+    def test_command_decodes_on_one_thread_before_input(self):
+        reader = self.make_reader()
+        command = reader._command(1)
+        i = command.index("-i")
+        self.assertEqual(command[i - len(app.DECODE_OPTIONS):i], list(app.DECODE_OPTIONS))
 
     def test_set_fps_on_running_reader_restarts_without_outage(self):
         self.patch_ffmpeg(frame_writer)
@@ -949,6 +960,181 @@ class CameraReaderTests(unittest.TestCase):
         reader.set_fps(2)
         self.assertEqual(reader._outage_since, 100.0)
         self.assertEqual(reader._backoff, 8.0)
+
+
+DOORBELL = (
+    "  - id: doorbell\n"
+    '    host: "127.0.0.1:8654"\n'
+    "    username: allo\n"
+    '    password: "bell-P4ss"\n'
+    '    rtsp_url: "rtsp://{username}:{password}@{host}/sd"\n'
+    "    rtsp_transport: udp\n"
+)
+TWO_SOURCES = SOURCES + DOORBELL + (
+    "cameras:\n"
+    "  - id: garage_1\n"
+    "    name: Garage 1\n"
+    "    channel: 7\n"
+    "  - id: front_door\n"
+    "    name: Front door\n"
+    "    source: doorbell\n"
+)
+ENCODED_PASSWORD = (
+    "video_sources:\n"
+    "  - id: dvr\n"
+    "    host: 192.0.2.10\n"
+    "    username: admin\n"
+    '    password: "p%40ss%3Aword"\n'
+    "cameras:\n"
+    "  - id: garage_1\n"
+    "    channel: 7\n"
+)
+
+
+class VideoSourceTests(unittest.TestCase):
+    """video_sources: the default and explicit sources, the URL templates, and the redaction of the URLs."""
+
+    def test_default_source_is_the_first(self):
+        _, config = make_config(self, TWO_SOURCES)
+        garage = config.cameras[0]
+        self.assertEqual(garage.source, "dvr")
+        self.assertEqual(garage.channel, 7)
+        self.assertEqual(app.build_rtsp_url(config.video_sources[0], garage),
+                         "rtsp://admin:pw-S3cret-xyz@192.0.2.10/cam/realmonitor?channel=7&subtype=1")
+
+    def test_explicit_source_without_channel(self):
+        _, config = make_config(self, TWO_SOURCES)
+        front = config.cameras[1]
+        self.assertEqual(front.source, "doorbell")
+        self.assertIsNone(front.channel)
+        self.assertEqual(app.build_rtsp_url(config.video_sources[1], front),
+                         "rtsp://allo:bell-P4ss@127.0.0.1:8654/sd")
+
+    def test_source_can_come_from_defaults(self):
+        text = SOURCES + DOORBELL + "defaults:\n  source: doorbell\ncameras:\n  - id: front_door\n    name: Front door\n"
+        _, config = make_config(self, text)
+        self.assertEqual(config.cameras[0].source, "doorbell")
+        self.assertIsNone(config.cameras[0].channel)
+
+    def test_each_reader_gets_its_source_url_and_transport(self):
+        with unittest.mock.patch.object(app, "CameraReader") as reader:
+            make_monitor(self, TWO_SOURCES)
+        calls = [args for args, _ in reader.call_args_list]
+        self.assertEqual([args[1] for args in calls], [
+            "rtsp://admin:pw-S3cret-xyz@192.0.2.10/cam/realmonitor?channel=7&subtype=1",
+            "rtsp://allo:bell-P4ss@127.0.0.1:8654/sd"])
+        self.assertEqual([args[3] for args in calls], ["tcp", "udp"])
+
+    def test_channel_required_when_template_uses_it(self):
+        with self.assertRaisesRegex(ValueError, r"cameras\[0\]\.channel"):
+            make_config(self, SOURCES + "cameras:\n  - id: garage_1\n    name: Garage 1\n")
+
+    def test_unknown_source_rejected(self):
+        with self.assertRaisesRegex(ValueError, r"cameras\[0\]\.source"):
+            make_config(self, SOURCES + "cameras:\n  - id: garage_1\n    source: nope\n    channel: 7\n")
+
+    def test_duplicate_source_id_rejected(self):
+        text = (SOURCES + "  - id: dvr\n    host: 192.0.2.11\n    username: admin\n    password: other\n"
+                "cameras:\n  - id: garage_1\n    channel: 7\n")
+        with self.assertRaisesRegex(ValueError, "duplicate video source id"):
+            make_config(self, text)
+
+    def test_missing_video_sources_rejected(self):
+        with self.assertRaisesRegex(ValueError, "video_sources"):
+            make_config(self, "cameras:\n  - id: garage_1\n    channel: 7\n")
+
+    def test_invalid_transport_rejected(self):
+        text = SOURCES + "    rtsp_transport: http\n" + "cameras:\n  - id: garage_1\n    channel: 7\n"
+        with self.assertRaisesRegex(ValueError, "rtsp_transport"):
+            make_config(self, text)
+
+    def test_old_dvr_key_rejected_without_secrets(self):
+        text = ('dvr:\n  host: 192.0.2.10\n  username: admin\n  password: "pw-S3cret-xyz"\n'
+                "cameras:\n  - id: garage_1\n    channel: 7\n")
+        with self.assertRaises(ValueError) as ctx:
+            make_config(self, text)
+        error = str(ctx.exception)
+        self.assertIn("video_sources", error)
+        self.assertNotIn("pw-S3cret-xyz", error)
+        self.assertNotIn("192.0.2.10", error)
+
+    def test_unknown_placeholder_rejected_without_secrets(self):
+        text = SOURCES + ('    rtsp_url: "rtsp://{username}:{password}@{host}/{token}"\n'
+                          "cameras:\n  - id: garage_1\n    channel: 7\n")
+        with self.assertRaises(ValueError) as ctx:
+            make_config(self, text)
+        self.assertIn("unknown placeholder", str(ctx.exception))
+        self.assertNotIn("pw-S3cret-xyz", str(ctx.exception))
+
+    def test_broken_template_rejected_without_secrets(self):
+        text = SOURCES + ('    rtsp_url: "rtsp://{username}:{password}@{host}/sd}"\n'
+                          "cameras:\n  - id: garage_1\n    channel: 7\n")
+        with self.assertRaises(ValueError) as ctx:
+            make_config(self, text)
+        self.assertIn("not a valid template", str(ctx.exception))
+        self.assertNotIn("pw-S3cret-xyz", str(ctx.exception))
+
+    def test_secrets_redact_url_and_password(self):
+        _, config = make_config(self, TWO_SOURCES)
+        source = config.video_sources[0]
+        url = app.build_rtsp_url(source, config.cameras[0])
+        redacted = app.redact(f"ffmpeg failed for {url}, password pw-S3cret-xyz", app.camera_secrets(source, url))
+        self.assertEqual(redacted, "ffmpeg failed for ***, password ***")
+
+    def test_secrets_redact_percent_encoded_password(self):
+        _, config = make_config(self, ENCODED_PASSWORD)
+        source = config.video_sources[0]
+        url = app.build_rtsp_url(source, config.cameras[0])
+        self.assertIn("p%40ss%3Aword", url)  # as written in the URL
+        logged = f"ffmpeg failed for {url}; password p@ss:word"
+        redacted = app.redact(logged, app.camera_secrets(source, url))
+        self.assertNotIn("p%40ss", redacted)
+        self.assertNotIn("p@ss:word", redacted)
+        self.assertNotIn("192.0.2.10", redacted)
+
+    def test_reader_secrets_hold_the_url_password_as_written_and_decoded(self):
+        with unittest.mock.patch.object(app, "CameraReader") as reader:
+            make_monitor(self, ENCODED_PASSWORD)
+        secrets = reader.call_args[0][2]
+        self.assertIn("p%40ss%3Aword", secrets)  # as written
+        self.assertIn("p@ss:word", secrets)  # percent-decoded
+
+    def test_check_config_lists_sources_and_cameras_without_secrets(self):
+        path, _ = make_config(self, TWO_SOURCES)
+        with unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            status = app.main(["--config", path, "--check-config"])
+        output = out.getvalue()
+        self.assertEqual(status, 0)
+        self.assertIn("video source dvr: transport=tcp", output)
+        self.assertIn("video source doorbell: transport=udp", output)
+        self.assertIn("garage_1: name='Garage 1' source=dvr channel=7", output)
+        self.assertIn("front_door: name='Front door' source=doorbell channel=-", output)
+        for secret in ("192.0.2.10", "127.0.0.1", "pw-S3cret-xyz", "bell-P4ss"):
+            self.assertNotIn(secret, output)
+
+    def test_attributes_name_source_and_null_channel(self):
+        _, config = make_config(self, TWO_SOURCES)
+        publisher = app.MqttPublisher(config.mqtt, on_ready=lambda: None)
+        publisher.publish = unittest.mock.Mock()
+        app.CameraState(config.cameras[1], publisher).publish_snapshot()
+        attributes = last_payload(publisher.publish, "person_detector/front_door/attributes")
+        self.assertEqual(attributes["source"], "doorbell")
+        self.assertIn("channel", attributes)
+        self.assertIsNone(attributes["channel"])
+
+    def test_detection_failure_names_source_not_url(self):
+        _, monitor = make_monitor(self, TWO_SOURCES)
+        camera = monitor.cameras[1]
+        monitor._analyse = unittest.mock.Mock(side_effect=RuntimeError("boom"))
+
+        def one_pass(**_kwargs):  # one frame, then the detection loop ends
+            monitor.stop_event.set()
+            return [(camera, object())]
+
+        monitor.frames.take_pass = one_pass
+        with self.assertLogs("person_detector", level="ERROR") as logs:
+            monitor._detection_loop()
+        self.assertIn("camera front_door (source doorbell): detection failed", logs.output[0])
 
 
 if __name__ == "__main__":
