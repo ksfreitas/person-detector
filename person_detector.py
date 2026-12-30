@@ -3,7 +3,7 @@
 
 Every enabled camera is decoded by an ffmpeg subprocess (RTSP, letterboxed to
 the model input size). A single detection worker analyses the latest frame of
-each camera with a YOLO11n model exported to NCNN and publishes the results to
+each camera with a YOLO model exported to NCNN and publishes the results to
 Mosquitto: retained availability, occupancy, count and attributes topics, plus
 a non-retained event for every detected / cleared transition. Home Assistant
 discovery is published on every connection, so the entities appear automatically.
@@ -41,11 +41,12 @@ import numpy as np
 import paho.mqtt.client as mqtt
 import yaml
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 DEFAULT_CONFIG = "/etc/person-detector/config.yaml"
 DEFAULT_RTSP_URL = "rtsp://{username}:{password}@{host}/cam/realmonitor?channel={channel}&subtype={subtype}"
 URL_PLACEHOLDERS = ("username", "password", "host", "channel", "subtype")  # replaced in rtsp_url templates
 UNIT_INTERVAL = "between 0 and 1 (exclusive)"
+INPUT_STRIDE = 32           # every side of the model input is a multiple of the largest YOLO stride
 MQTT_PREFIX = "mqtt."         # section prefixes used in configuration error messages
 DETECTOR_PREFIX = "detector."
 LOGGING_PREFIX = "logging."
@@ -105,7 +106,7 @@ class MqttConfig:
 class DetectorConfig:
     model_param: str
     model_bin: str
-    input_size: int
+    input_size: tuple[int, int]  # (width, height)
     threads: int
     device: str
     confidence: float
@@ -190,6 +191,17 @@ def _number(section: dict[str, Any], prefix: str, key: str, default: Any,
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not valid(value):
         raise ValueError(f"'{prefix}{key}' must be {rule}")
     return float(value)
+
+
+def _input_size(section: dict[str, Any], prefix: str, key: str, default: Any = _REQUIRED) -> tuple[int, int]:
+    """Model input as (width, height), from one integer (a square) or a [width, height] list."""
+    value = _lookup(section, prefix, key, default)
+    sides = value if isinstance(value, list) else [value, value]
+    if len(sides) != 2 or any(isinstance(side, bool) or not isinstance(side, int)
+                              or side < INPUT_STRIDE or side % INPUT_STRIDE for side in sides):
+        raise ValueError(f"'{prefix}{key}' must be a multiple of {INPUT_STRIDE}, "
+                         f"or [width, height] with multiples of {INPUT_STRIDE}")
+    return sides[0], sides[1]
 
 
 def _section(raw: dict[str, Any], key: str) -> dict[str, Any]:
@@ -310,7 +322,7 @@ def load_config(path: str) -> AppConfig:
     detector_cfg = DetectorConfig(
         model_param=_text(det_raw, DETECTOR_PREFIX, "model_param", "/opt/person-detector/model/model.ncnn.param"),
         model_bin=_text(det_raw, DETECTOR_PREFIX, "model_bin", "/opt/person-detector/model/model.ncnn.bin"),
-        input_size=_integer(det_raw, DETECTOR_PREFIX, "input_size", 320, minimum=32),
+        input_size=_input_size(det_raw, DETECTOR_PREFIX, "input_size", 320),
         threads=_integer(det_raw, DETECTOR_PREFIX, "threads", 2, minimum=1),
         device=(_text(det_raw, DETECTOR_PREFIX, "device", "cpu") or "").strip().lower(),
         confidence=_number(det_raw, DETECTOR_PREFIX, "confidence", 0.5, lambda v: 0 < v < 1, UNIT_INTERVAL),
@@ -494,10 +506,11 @@ def camera_secrets(source: VideoSource, url: str) -> tuple[str, ...]:
     return tuple(secret for secret in secrets if secret)
 
 
-def scale_filter(size: int, fps: float | None) -> str:
-    """ffmpeg filter chain: optional frame rate, then letterbox to size x size."""
-    steps = [f"scale={size}:{size}:force_original_aspect_ratio=decrease",
-             f"pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color={LETTERBOX_COLOR}"]
+def scale_filter(size: tuple[int, int], fps: float | None) -> str:
+    """ffmpeg filter chain: optional frame rate, then letterbox to size (width, height)."""
+    width, height = size
+    steps = [f"scale={width}:{height}:force_original_aspect_ratio=decrease",
+             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={LETTERBOX_COLOR}"]
     if fps is not None:
         steps.insert(0, f"fps={fps:g}")
     return ",".join(steps)
@@ -620,7 +633,7 @@ class CameraReader(threading.Thread):
     """Decodes one camera with ffmpeg and reconnects with exponential backoff."""
 
     def __init__(self, camera: CameraConfig, url: str, secrets: Iterable[str], transport: str,
-                 size: int, on_frame: Callable[[CameraConfig, np.ndarray], None]) -> None:
+                 size: tuple[int, int], on_frame: Callable[[CameraConfig, np.ndarray], None]) -> None:
         super().__init__(name=f"reader-{camera.id}", daemon=True)
         self.camera = camera
         self.last_frame_time = time.monotonic()  # creation time counts until the first frame
@@ -631,7 +644,7 @@ class CameraReader(threading.Thread):
         self._url = url
         self._transport = transport
         self._size = size
-        self._frame_bytes = size * size * 3
+        self._frame_bytes = size[0] * size[1] * 3
         self._on_frame = on_frame
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
@@ -735,11 +748,12 @@ class CameraReader(threading.Thread):
             pass
 
     def _read_frames(self, proc: subprocess.Popen) -> None:
+        width, height = self._size
         while not self._stop_event.is_set():
             buf = _read_exact(proc.stdout, self._frame_bytes)
             if buf is None:
                 return
-            frame = np.frombuffer(buf, dtype=np.uint8).reshape(self._size, self._size, 3)
+            frame = np.frombuffer(buf, dtype=np.uint8).reshape(height, width, 3)
             self._note_frame()
             self._on_frame(self.camera, frame)
             self.last_frame_time = time.monotonic()
@@ -791,9 +805,10 @@ class CameraReader(threading.Thread):
 # --------------------------------------------------------------------- detector
 
 class PersonDetector:
-    """NCNN runtime wrapper for a YOLO11n model; reports people only (COCO class 0)."""
+    """NCNN runtime wrapper for a YOLO11 or YOLO26 model; reports people only (COCO class 0)."""
 
-    def __init__(self, param_path: str, bin_path: str, input_size: int, threads: int, device: str = "cpu") -> None:
+    def __init__(self, param_path: str, bin_path: str, input_size: tuple[int, int], threads: int,
+                 device: str = "cpu") -> None:
         for path in (param_path, bin_path):
             if not os.path.isfile(path):
                 raise FileNotFoundError(f"model file not found: {path}")
@@ -938,7 +953,7 @@ def discovery_messages(cfg: MqttConfig, camera: CameraConfig) -> list[tuple[str,
     object_id = f"person_detector_{cid}"
     common: dict[str, Any] = {
         "device": {"identifiers": [object_id], "name": f"{camera.name} camera",
-                   "manufacturer": "person-detector", "model": "YOLO11n NCNN", "sw_version": VERSION},
+                   "manufacturer": "person-detector", "model": "YOLO NCNN", "sw_version": VERSION},
         "availability": [{"topic": f"{base}/status"}, {"topic": f"{base}/{cid}/availability"}],
         "availability_mode": "all",
         "payload_available": "online",
@@ -1245,6 +1260,7 @@ class Monitor:
 def run_test_image(config: AppConfig, image_path: str) -> int:
     """Decode one image like a camera frame and print the people found in it."""
     size = config.detector.input_size
+    width, height = size
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", os.path.abspath(image_path),
            "-vf", scale_filter(size, None), "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
     try:
@@ -1254,11 +1270,11 @@ def run_test_image(config: AppConfig, image_path: str) -> int:
         # An expected failure: no traceback needed.
         logger.error("cannot run ffmpeg: %s", exc)  # NOSONAR
         return 1
-    if result.returncode != 0 or len(result.stdout) != size * size * 3:
+    if result.returncode != 0 or len(result.stdout) != width * height * 3:
         message = result.stderr.decode("utf-8", "replace").strip() or "no frame decoded"
         logger.error("cannot decode %s: %s", image_path, message)
         return 1
-    frame = np.frombuffer(result.stdout, dtype=np.uint8).reshape(size, size, 3)
+    frame = np.frombuffer(result.stdout, dtype=np.uint8).reshape(height, width, 3)
     try:
         detector = PersonDetector(config.detector.model_param, config.detector.model_bin,
                                   size, config.detector.threads, config.detector.device)
@@ -1310,7 +1326,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check_config:
         print("config OK")
-        print(f"  detector: device={config.detector.device} threads={config.detector.threads}")
+        width, height = config.detector.input_size
+        print(f"  detector: device={config.detector.device} threads={config.detector.threads} input={width}x{height}")
         for source in config.video_sources:
             print(f"  video source {source.id}: transport={source.rtsp_transport}")
         for camera in config.cameras:

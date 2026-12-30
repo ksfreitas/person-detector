@@ -1,5 +1,6 @@
 """Unit tests for the MQTT-adjustable settings (confidence and fps) in person_detector.py."""
 
+import hashlib
 import io
 import logging
 import os
@@ -75,8 +76,8 @@ FPS_RE = re.compile(r"^\s*(?:-\s+)?fps:")
 FPS_VALUE_RE = re.compile(r"fps: \S+")
 
 # Reader tests: the frames are tiny and "ffmpeg" is a child process, so no ffmpeg or camera is needed.
-FRAME_SIZE = 4
-FRAME_BYTES = FRAME_SIZE * FRAME_SIZE * 3
+FRAME_SIZE = (6, 4)  # width, height; different sides so that a swap fails
+FRAME_BYTES = FRAME_SIZE[0] * FRAME_SIZE[1] * 3
 TIMEOUT = 10.0  # longest wait for an event; a passing test never gets near it
 FRAME_WRITER = (
     "import sys, time\n"
@@ -154,7 +155,7 @@ def frame_writer(fps):
 
 class ConstantsTests(unittest.TestCase):
     def test_values(self):
-        self.assertEqual(app.VERSION, "2.0.0")
+        self.assertEqual(app.VERSION, "2.1.0")
         self.assertEqual((CONFIDENCE.minimum, CONFIDENCE.maximum), (0.01, 0.99))
         self.assertEqual((FPS.minimum, FPS.maximum, FPS.step), (0.5, 10, 0.5))
 
@@ -793,11 +794,13 @@ class FrameLog:
         self._lock = threading.Lock()
         self._markers = []   # marker of every frame, in arrival order
         self._seen = {}      # marker -> Event, set when the first frame with that marker arrives
+        self.shapes = set()  # shapes of the delivered frames
 
     def put(self, _camera, frame):
         """The reader's on_frame callback; it runs on the reader thread."""
         marker_value = int(frame[0, 0, 0])
         with self._lock:
+            self.shapes.add(frame.shape)
             self._markers.append(marker_value)
             self._event(marker_value).set()
 
@@ -901,6 +904,13 @@ class CameraReaderTests(unittest.TestCase):
         i = command.index("-i")
         self.assertEqual(command[i - len(app.DECODE_OPTIONS):i], list(app.DECODE_OPTIONS))
 
+    def test_frames_are_height_by_width(self):
+        self.patch_ffmpeg(frame_writer)
+        reader = self.make_reader()
+        reader.start()
+        self.frames.wait_for(marker(1))
+        self.assertEqual(self.frames.shapes, {(4, 6, 3)})
+
     def test_set_fps_on_running_reader_restarts_without_outage(self):
         self.patch_ffmpeg(frame_writer)
         reader = self.make_reader()
@@ -989,6 +999,50 @@ ENCODED_PASSWORD = (
     "  - id: garage_1\n"
     "    channel: 7\n"
 )
+
+
+class InputSizeTests(unittest.TestCase):
+    """detector.input_size: one integer for a square model input, or [width, height]."""
+
+    def load(self, value):
+        _, config = make_config(self, f"detector:\n  input_size: {value}\n" + CONFIG_TEXT)
+        return config.detector.input_size
+
+    def test_default_is_a_320_square(self):
+        _, config = make_config(self)
+        self.assertEqual(config.detector.input_size, (320, 320))
+
+    def test_integer_is_a_square(self):
+        self.assertEqual(self.load("256"), (256, 256))
+
+    def test_list_is_width_and_height(self):
+        self.assertEqual(self.load("[320, 224]"), (320, 224))
+
+    def test_invalid_values_rejected(self):
+        for value in ("300", "0", "-32", "true", "320.0", "[]", "[320]", "[320, 224, 3]", '[320, "224"]',
+                      "[320, 200]", "[320, true]", "{width: 320}", '"320x224"'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, r"detector\.input_size"):
+                self.load(value)
+
+    def test_scale_filter_square_and_rectangular(self):
+        self.assertEqual(app.scale_filter((320, 320), 1),
+                         "fps=1,scale=320:320:force_original_aspect_ratio=decrease,"
+                         "pad=320:320:(ow-iw)/2:(oh-ih)/2:color=0x727272")
+        self.assertEqual(app.scale_filter((320, 224), None),
+                         "scale=320:224:force_original_aspect_ratio=decrease,"
+                         "pad=320:224:(ow-iw)/2:(oh-ih)/2:color=0x727272")
+
+
+class ShippedModelTests(unittest.TestCase):
+    """The model files in models/ are intact: a line ending conversion or a partial checkout would break them."""
+
+    def test_checksums_match_the_readme(self):
+        text = read_text(os.path.join(REPO_ROOT, "models", "README.md"))
+        listed = re.findall(r"^([0-9a-f]{64})  (\S+)\r?$", text, re.MULTILINE)
+        self.assertEqual(len(listed), 4)
+        for checksum, name in listed:
+            with self.subTest(name=name), open(os.path.join(REPO_ROOT, "models", name), "rb") as handle:
+                self.assertEqual(hashlib.sha256(handle.read()).hexdigest(), checksum)
 
 
 class VideoSourceTests(unittest.TestCase):
@@ -1109,6 +1163,7 @@ class VideoSourceTests(unittest.TestCase):
         self.assertIn("video source doorbell: transport=udp", output)
         self.assertIn("garage_1: name='Garage 1' source=dvr channel=7", output)
         self.assertIn("front_door: name='Front door' source=doorbell channel=-", output)
+        self.assertIn("input=320x320", output)
         for secret in ("192.0.2.10", "127.0.0.1", "pw-S3cret-xyz", "bell-P4ss"):
             self.assertNotIn(secret, output)
 

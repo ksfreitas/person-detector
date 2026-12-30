@@ -8,7 +8,7 @@ A single long-running Python process that turns DVR camera streams into Home Ass
 
 - Python 3.12, single module, no web server and no database
 - `ffmpeg` subprocesses for RTSP decoding
-- YOLO11n exported to NCNN, on the CPU or on a Vulkan GPU
+- YOLO26n exported to NCNN (included in `models/`), on the CPU or on a Vulkan GPU
 - MQTT (Mosquitto) through `paho-mqtt` 2, with Home Assistant MQTT discovery
 - YAML configuration (also rewritten by the service), systemd service, logrotate
 
@@ -69,3 +69,7 @@ Home Assistant can change each camera's confidence over MQTT. The service writes
 ## mqtt-adjustable-fps — 2026-12-26
 
 Home Assistant can also change each camera's frame rate over MQTT, through the same settings table, commands and file rewrite as the confidence. A new rate restarts only that camera's ffmpeg process as a planned restart. Public topics are in [api.md](api.md); the decision is recorded in [ADR-002](adr/002-fps-change-restarts-ffmpeg.md).
+
+## lighter-detection-model — 2026-12-30
+
+The model input no longer has to be square: `detector.input_size` is one number or `[width, height]`, the same for every camera, and it defines the ffmpeg letterbox, the frame size and the model files that fit. The repository includes YOLO26n exported to NCNN for 320x224 and 320x320 in `models/`; the service still loads its model from the paths in the configuration. The project is licensed under AGPL-3.0, like the models. The measurements and the decision are recorded in [ADR-003](adr/003-detection-model.md).

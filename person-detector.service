@@ -1,5 +1,5 @@
 [Unit]
-Description=Person detector for DVR cameras (YOLO11n), reporting to Home Assistant via MQTT
+Description=Person detector for DVR cameras (YOLO), reporting to Home Assistant via MQTT
 Wants=network-online.target
 After=network-online.target mosquitto.service
 

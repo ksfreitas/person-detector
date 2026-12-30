@@ -1,7 +1,7 @@
 # person-detector
 
 Watches one or more RTSP camera streams, from a Dahua-style DVR or other RTSP
-sources, detects people with a YOLO11n model (NCNN runtime, CPU only) and reports
+sources, detects people with a YOLO26n model (NCNN runtime, CPU only) and reports
 the result to Home Assistant through the Mosquitto MQTT broker, using MQTT discovery.
 
 Target: Raspberry Pi 4, Ubuntu 24.04, Python 3.12.
@@ -20,25 +20,33 @@ The service recovers by itself from network drops, broker restarts and DVR outag
 
 - `person_detector.py` - the application
 - `requirements.txt` - Python dependencies
-- `model/` - `model.ncnn.param` and `model.ncnn.bin` (YOLO11n exported to NCNN, input size 320)
+- `model/` - `model.ncnn.param` and `model.ncnn.bin`, copied from one of the folders in `models/`
 - `venv/` - Python virtual environment
 
 The configuration is `/etc/person-detector/config.yaml` (copied from `config.example.yaml`). It lives outside `/opt` because the service writes to it and must not be able to write to its own code.
 
 ## Model
 
-The model files are not stored in this repository. Export YOLO11n to NCNN once,
-on any machine with Python (the export needs `ultralytics` and PyTorch, the
-service does not):
+The repository includes YOLO26n, exported to NCNN in two input sizes:
+
+| Folder | `detector.input_size` | Use it for |
+| --- | --- | --- |
+| `models/yolo26n-320x224` | `[320, 224]` | landscape cameras, such as 16:9 or 704x480 (recommended) |
+| `models/yolo26n-320x320` | `320` | portrait or square cameras, or a mix of shapes |
+
+Cameras are letterboxed to the model input, and the gray bars cost as much CPU as the picture. For landscape cameras 320x224 shows the same picture at the same scale as 320x320 with 30% fewer pixels. One model serves all cameras. Always change the model files and `input_size` together.
+
+YOLO26n gives slightly lower scores than YOLO11n, which earlier versions used. Your `confidence` settings can stay as they are; if a camera starts to miss people, lower its value by 0.05 to 0.07.
+
+To use another size or another YOLO model, export it on any machine with Python (the export needs `ultralytics` and PyTorch, the service does not):
 
 ```bash
 python3 -m venv /tmp/export && /tmp/export/bin/pip install ultralytics
-/tmp/export/bin/yolo export model=yolo11n.pt format=ncnn imgsz=320
-# copy yolo11n_ncnn_model/model.ncnn.param and model.ncnn.bin to /opt/person-detector/model/
+/tmp/export/bin/yolo export model=yolo26n.pt format=ncnn imgsz=224,320
+# copy yolo26n_ncnn_model/model.ncnn.param and model.ncnn.bin to /opt/person-detector/model/
 ```
 
-`imgsz` must match `detector.input_size` (320 by default). The YOLO11n weights
-are published by Ultralytics under the AGPL-3.0 license.
+Mind the order: `imgsz` is height, width, while `input_size` is `[width, height]`. Both must be multiples of 32. YOLO11n and YOLO26n work without code changes.
 
 ## Install
 
@@ -49,7 +57,7 @@ sudo apt install ffmpeg python3-venv
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin person-detector
 sudo mkdir -p /opt/person-detector/model
 sudo cp person_detector.py requirements.txt /opt/person-detector/
-sudo cp model.ncnn.param model.ncnn.bin /opt/person-detector/model/
+sudo cp models/yolo26n-320x224/model.ncnn.* /opt/person-detector/model/   # must match detector.input_size
 sudo python3 -m venv /opt/person-detector/venv
 sudo /opt/person-detector/venv/bin/pip install -r /opt/person-detector/requirements.txt
 sudo install -d -o root -g person-detector -m 0770 /etc/person-detector
@@ -112,7 +120,7 @@ Without these steps a change of confidence or FPS in Home Assistant is refused a
 | --- | --- |
 | `video_sources` | list of RTSP sources; the first one is the default. Each has `id` (lowercase letters, digits, underscores; unique), `rtsp_url` template (default: the Dahua-style path), `host`, `username`, `password` (each required only if the template uses it), `rtsp_transport` (`tcp`/`udp`, default `tcp`), `subtype` (0 main, 1 sub, default 1) |
 | `mqtt` | `host`, `port`, `username`, `password`, `client_id`, `base_topic`, `discovery_prefix`, `ha_status_topic` |
-| `detector` | `model_param`, `model_bin`, `input_size` (must match the model), `threads`, `device` (`cpu`, `auto`, `vulkan`, `vulkan:N`), `confidence`, `nms_iou` |
+| `detector` | `model_param`, `model_bin`, `input_size` (must match the model: one number for a square, or `[width, height]`; multiples of 32), `threads`, `device` (`cpu`, `auto`, `vulkan`, `vulkan:N`), `confidence`, `nms_iou` |
 | `defaults` | per-camera defaults: `source`, `fps`, `confidence`, `detect_frames`, `clear_after`, `stale_after` |
 | `cameras` | list of `id` (lowercase, digits, underscores), `name`, `source` (an `id` from `video_sources`, default the first), `channel` (from 1, per camera only; required if the source's `rtsp_url` has `{channel}`), optional `enabled: false` and any default |
 | `logging` | `file`, `level`, `stats_interval` (seconds, 0 disables the statistics line) |
@@ -150,7 +158,7 @@ Each camera has a "Confidence" slider (0.01 to 0.99) and an "FPS" slider (0.5 to
 - Other edits made to the file while the service runs are kept, but still need a restart to apply. If an editor already had the file open, saving it overwrites a value changed from Home Assistant in the meantime.
 - Anyone allowed to publish on the broker can change either value, including to one that practically disables detection or to a frame rate that overloads the CPU: protect the broker with credentials and access control.
 
-To choose the FPS, remember that all cameras share one detector: at about 0.2 s per detection, a Raspberry Pi 4 analyzes about 5 frames per second in total, and frames beyond that are dropped. Keep `1 / fps` well below `stale_after` and `clear_after`.
+To choose the FPS, remember that all cameras share one detector: at about 0.12 s per detection with the 320x224 model, a Raspberry Pi 4 analyzes about 8 frames per second in total at most, and frames beyond that are dropped. Keep `1 / fps` well below `stale_after` and `clear_after`.
 
 ## Hardware acceleration
 
@@ -170,7 +178,7 @@ Requirements: a Vulkan driver (`mesa-vulkan-drivers` on Ubuntu), a GPU render no
 The first start on a GPU compiles its shaders, which can take minutes on small GPUs;
 Mesa caches them in `/var/cache/person-detector` for the next starts.
 
-Measured on a Raspberry Pi 4: about 0.2 s per detection on the CPU and about 1.5 s on
+Measured on a Raspberry Pi 4 with YOLO11n at 320x320: about 0.2 s per detection on the CPU and about 1.5 s on
 the V3D GPU, so keep `cpu` there. A GPU helps on machines with a capable GPU, such as
 a mini PC with Intel or AMD graphics. NPUs such as Hailo or Coral are not supported by
 NCNN and would need another backend.
@@ -204,7 +212,7 @@ sudo /opt/person-detector/venv/bin/python /opt/person-detector/person_detector.p
 
 - `--check-config` validates the file and prints one line per video source and one per camera.
 - `--test-image PATH` decodes one image like a camera frame, prints the number
-  of people and each score and box (in the 320x320 input space), and exits. It uses `detector.confidence`, not the per-camera values.
+  of people and each score and box (in the pixels of the model input), and exits. It uses `detector.confidence`, not the per-camera values.
 - `--config PATH` selects another configuration file.
 
 ## Tests
@@ -235,3 +243,7 @@ and a stalled stream is restarted by the watchdog. The unit also adds the `rende
 
 If person-detector is useful to you, you can support its development through
 [GitHub Sponsors](https://github.com/sponsors/ksfreitas).
+
+## License
+
+person-detector is licensed under the [GNU Affero General Public License v3.0](LICENSE). The YOLO26n model in `models/` is by [Ultralytics](https://github.com/ultralytics/ultralytics), also under AGPL-3.0; see [models/README.md](models/README.md).
